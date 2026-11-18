@@ -519,6 +519,10 @@ const CARD_BORDER: f32 = 1.;
 fn brand_orange() -> Hsla {
     gpui::rgb(0xD97757).into()
 }
+/// Phosphor green, like an 80s terminal, for the loader's skip link.
+fn terminal_green() -> Hsla {
+    gpui::rgb(0x33FF33).into()
+}
 fn card(d: gpui::Div) -> gpui::Div {
     d.bg(gpui::black())
         .text_color(gpui::white())
@@ -1751,7 +1755,7 @@ impl Workbench {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = this.update(cx, |this, cx| match accounts::create_profile() {
+            let _ = this.update(cx, |this, cx| match accounts::create_profile(this.accounts.len() + 1) {
                 Ok(account) => {
                     this.accounts.push(account.clone());
                     session.update(cx, |s, cx| s.restart_with(account, None, None, cx));
@@ -4695,9 +4699,11 @@ impl Workbench {
                     .child(
                         div()
                             .id("loader-skip")
-                            .h(px(20.))
-                            .text_size(px(13.))
-                            .text_color(t.button_bg)
+                            .h(px(26.))
+                            .text_size(px(18.))
+                            .font_family("Menlo")
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(terminal_green())
                             .when(waited >= STARTUP_SKIP_AFTER, |d| {
                                 d.cursor_pointer().hover(|s| s.underline()).child("Continue without waiting").on_click(cx.listener(
                                     |this, _, _, cx| {

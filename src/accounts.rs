@@ -44,6 +44,10 @@ pub struct Account {
     pub status: Option<AuthStatus>,
     /// Custom avatar image, looked up whenever the status is refreshed.
     pub avatar: Option<PathBuf>,
+    /// Position in the account list (the default account is 1), so names
+    /// read "Account 2", "Account 3" in order even after a profile folder
+    /// in between is removed.
+    pub number: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Deserialize)]
@@ -59,7 +63,7 @@ pub struct AuthStatus {
 
 impl Account {
     pub fn default_account() -> Self {
-        Self { id: DEFAULT_ID.into(), config_dir: None, status: None, avatar: None }
+        Self { id: DEFAULT_ID.into(), config_dir: None, status: None, avatar: None, number: 1 }
     }
 
     fn email(&self) -> Option<&str> {
@@ -77,7 +81,7 @@ impl Account {
     }
 
     pub fn profile_name(&self) -> String {
-        if self.id == DEFAULT_ID { "Default account".into() } else { capitalize(&self.id.replace('-', " ")) }
+        if self.id == DEFAULT_ID { "Default account".into() } else { format!("Account {}", self.number) }
     }
 
     /// e.g. "Pro · Acme Inc" — plan and organization if known.
@@ -184,13 +188,15 @@ pub fn discover() -> Vec<Account> {
         dirs.sort();
         for dir in dirs {
             let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            accounts.push(Account { id, config_dir: Some(dir), status: None, avatar: None });
+            let number = accounts.len() + 1;
+            accounts.push(Account { id, config_dir: Some(dir), status: None, avatar: None, number });
         }
     }
     accounts
 }
 
-pub fn create_profile() -> std::io::Result<Account> {
+/// A new, empty profile. `number` is its place in the list (see `Account::number`).
+pub fn create_profile(number: usize) -> std::io::Result<Account> {
     let mut n = 2;
     let dir = loop {
         let dir = profiles_dir().join(format!("account-{n}"));
@@ -200,7 +206,7 @@ pub fn create_profile() -> std::io::Result<Account> {
         n += 1;
     };
     fs::create_dir_all(&dir)?;
-    Ok(Account { id: format!("account-{n}"), config_dir: Some(dir), status: None, avatar: None })
+    Ok(Account { id: format!("account-{n}"), config_dir: Some(dir), status: None, avatar: None, number })
 }
 
 /// Find the `claude` executable. Apps launched from Finder don't get the
@@ -372,6 +378,7 @@ mod tests {
             config_dir: None,
             status: Some(AuthStatus { logged_in: true, email: Some(email.into()), ..Default::default() }),
             avatar: None,
+            number: 2,
         }
     }
 
@@ -382,7 +389,7 @@ mod tests {
             let dir = base.join(id);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(".claude.json"), "{}").unwrap();
-            Account { id: id.into(), config_dir: Some(dir), status: None, avatar: None }
+            Account { id: id.into(), config_dir: Some(dir), status: None, avatar: None, number: 2 }
         };
         let (a, b) = (profile("account-2"), profile("account-3"));
         let mut known = KnownStatuses::new();
@@ -461,8 +468,8 @@ mod tests {
         fs::write(src.join("old.jsonl"), "{}").unwrap();
         thread::sleep(Duration::from_millis(20));
         fs::write(src.join("new.jsonl"), "{}").unwrap();
-        let from = Account { id: "a".into(), config_dir: Some(a), status: None, avatar: None };
-        let to = Account { id: "b".into(), config_dir: Some(b.clone()), status: None, avatar: None };
+        let from = Account { id: "a".into(), config_dir: Some(a), status: None, avatar: None, number: 2 };
+        let to = Account { id: "b".into(), config_dir: Some(b.clone()), status: None, avatar: None, number: 3 };
         assert_eq!(carry_conversation(&from, &to, cwd).as_deref(), Some("new"));
         assert!(b.join("projects").join(project_slug(cwd)).join("new.jsonl").exists());
         fs::remove_dir_all(base).ok();
@@ -482,7 +489,8 @@ mod tests {
 
     #[test]
     fn labels() {
-        let mut acct = Account { id: "account-2".into(), config_dir: None, status: None, avatar: None };
+        // Named by place in the list, not folder: account-3 second in line is "Account 2".
+        let mut acct = Account { id: "account-3".into(), config_dir: None, status: None, avatar: None, number: 2 };
         assert_eq!(acct.label(), "Account 2");
         acct.status = Some(AuthStatus { logged_in: false, ..Default::default() });
         assert_eq!(acct.label(), "Account 2 · signed out");
