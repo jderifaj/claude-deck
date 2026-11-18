@@ -9,7 +9,8 @@ use std::{
 };
 
 use gpui::{
-    AnchoredPositionMode, AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context, Entity, EntityId, FocusHandle,
+    AnchoredPositionMode, AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity,
+    EntityId, FocusHandle,
     Focusable, Hsla, MouseButton, PathPromptOptions, PromptLevel, SharedString, StyleRefinement, Subscription, Task,
     Animation, AnimationExt, Transformation, Window, anchored, deferred, div, ease_in_out, ease_out_quint, img, point, prelude::*, px,
     radians, svg,
@@ -290,6 +291,8 @@ pub struct Workbench {
     copied: Option<(usize, usize)>,
     copied_timer: Option<Task<()>>,
     layout: Layout,
+    /// Pane sizes dragged in the grid; None (or a stale count) is equal sizes.
+    grid_sizes: Option<GridSizes>,
     themes: Vec<ThemeChoice>,
     usage: HashMap<String, Usage>,
     settings: Settings,
@@ -390,6 +393,60 @@ struct DragSection(usize);
 /// A charge code being dragged: (section, index in it).
 #[derive(Clone)]
 struct DragCode(usize, usize);
+
+/// A grid divider being dragged: the line before column `.1` of row `.0`
+/// (`Some`), or the line above row `.0` (`None`).
+#[derive(Clone, Copy)]
+struct DragDivider(usize, Option<usize>);
+
+/// Nothing follows the pointer while a divider is dragged; the panes move.
+struct DividerPreview;
+
+impl Render for DividerPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Smallest share a pane can be dragged down to, in pixels.
+const MIN_PANE_WIDTH: f32 = 220.;
+const MIN_PANE_HEIGHT: f32 = 120.;
+/// How wide the grab area around a divider is.
+const DIVIDER_GRAB: f32 = 8.;
+
+/// Relative sizes of the grid's rows and of the panes in each row, as flex
+/// weights. Kept for the grid shape they were dragged in (`count` sessions),
+/// so adding or closing a session goes back to equal sizes.
+#[derive(Clone)]
+struct GridSizes {
+    count: usize,
+    rows: Vec<f32>,
+    cols: Vec<Vec<f32>>,
+}
+
+impl GridSizes {
+    fn equal(count: usize, cols: usize) -> Self {
+        let row_lens: Vec<usize> = (0..count).step_by(cols.max(1)).map(|start| cols.min(count - start)).collect();
+        Self { count, rows: vec![1.; row_lens.len()], cols: row_lens.iter().map(|&n| vec![1.; n]).collect() }
+    }
+
+    /// Moves the line between `weights[ix - 1]` and `weights[ix]` to `pos`
+    /// pixels along a container `len` pixels long, keeping each side at
+    /// least `min` pixels.
+    fn drag(weights: &mut [f32], ix: usize, pos: f32, len: f32, min: f32) {
+        if ix == 0 || ix >= weights.len() || len <= 0. {
+            return;
+        }
+        let total: f32 = weights.iter().sum();
+        let start: f32 = weights[..ix - 1].iter().sum::<f32>() / total * len;
+        let pair = (weights[ix - 1] + weights[ix]) / total * len;
+        let min = min.min(pair / 2.);
+        let first = (pos - start).clamp(min, pair - min);
+        let pair_weight = weights[ix - 1] + weights[ix];
+        weights[ix - 1] = pair_weight * first / pair;
+        weights[ix] = pair_weight - weights[ix - 1];
+    }
+}
 
 /// What follows the pointer while a section or code is dragged.
 struct DragPreview {
@@ -891,6 +948,7 @@ impl Workbench {
             copied: None,
             copied_timer: None,
             layout: Layout::Grid,
+            grid_sizes: None,
             themes: catalog::builtin_choices(),
             usage: usage::load_all(),
             settings,
@@ -3712,27 +3770,126 @@ impl Workbench {
             })
     }
 
-    fn render_grid(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn grid_cols(&self) -> usize {
+        (self.sessions.len() as f32).sqrt().ceil().max(1.) as usize
+    }
+
+    /// The grid's sizes for the current sessions: the dragged ones if they
+    /// still fit, otherwise equal.
+    fn current_grid_sizes(&self) -> GridSizes {
         let n = self.sessions.len();
-        let cols = (n as f32).sqrt().ceil().max(1.) as usize;
+        self.grid_sizes.clone().filter(|g| g.count == n).unwrap_or_else(|| GridSizes::equal(n, self.grid_cols()))
+    }
+
+    fn drag_divider(&mut self, e: &DragMoveEvent<DragDivider>, cx: &mut Context<Self>) {
+        let DragDivider(row, col) = *e.drag(cx);
+        let mut sizes = self.current_grid_sizes();
+        let (b, p) = (e.bounds, e.event.position);
+        match col {
+            Some(col) => {
+                let Some(weights) = sizes.cols.get_mut(row) else { return };
+                GridSizes::drag(weights, col, (p.x - b.origin.x).into(), b.size.width.into(), MIN_PANE_WIDTH);
+            }
+            None => GridSizes::drag(&mut sizes.rows, row, (p.y - b.origin.y).into(), b.size.height.into(), MIN_PANE_HEIGHT),
+        }
+        self.grid_sizes = Some(sizes);
+        cx.notify();
+    }
+
+    /// Makes the panes either side of a divider equal again (double-click).
+    fn reset_divider(&mut self, DragDivider(row, col): DragDivider, cx: &mut Context<Self>) {
+        let mut sizes = self.current_grid_sizes();
+        let weights = match col {
+            Some(col) => sizes.cols.get_mut(row).map(|w| (w, col)),
+            None => Some((&mut sizes.rows, row)),
+        };
+        if let Some((w, ix)) = weights.filter(|(w, ix)| *ix > 0 && *ix < w.len()) {
+            let half = (w[ix - 1] + w[ix]) / 2.;
+            w[ix - 1] = half;
+            w[ix] = half;
+        }
+        self.grid_sizes = Some(sizes);
+        cx.notify();
+    }
+
+    /// The invisible strip over a divider that's grabbed to resize panes.
+    fn divider_handle(&self, divider: DragDivider, cx: &mut Context<Self>) -> impl IntoElement {
+        let vertical = divider.1.is_some();
+        let id = SharedString::from(format!("grid-divider-{}-{}", divider.0, divider.1.map_or(-1, |c| c as i64)));
+        let half = (DIVIDER_GRAB - 2.) / 2.;
+        div()
+            .id(id)
+            .absolute()
+            .occlude()
+            .map(|d| {
+                if vertical {
+                    d.top_0().bottom_0().left(px(-half - 2.)).w(px(DIVIDER_GRAB)).cursor(CursorStyle::ResizeLeftRight)
+                } else {
+                    d.left_0().right_0().top(px(-half - 2.)).h(px(DIVIDER_GRAB)).cursor(CursorStyle::ResizeUpDown)
+                }
+            })
+            .on_drag(divider, |_, _, _, cx| cx.new(|_| DividerPreview))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    this.reset_divider(divider, cx);
+                }
+            }))
+    }
+
+    fn render_grid(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let cols = self.grid_cols();
+        let sizes = self.current_grid_sizes();
         // Dividers are borders on the panes, not gaps over a filled
         // background, so see-through panes don't show the fill. They're
         // drawn in the neutral grey of Claude Code's own rules around the
-        // prompt, thick enough to tell the panes apart at a glance.
+        // prompt, thick enough to tell the panes apart at a glance. Each one
+        // can be dragged to resize the panes either side of it.
         let divider = theme::hex(if t.is_dark { "#888888" } else { "#999999" }).unwrap_or(t.border);
-        let mut grid = div().flex_1().min_h(px(0.)).flex().flex_col();
+        let weighted = |mut d: gpui::Stateful<gpui::Div>, w: f32| {
+            d.style().flex_grow = Some(w);
+            d
+        };
+        let mut grid = div()
+            .id("session-grid")
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DragDivider>, _, cx| {
+                if e.drag(cx).1.is_none() {
+                    this.drag_divider(e, cx);
+                }
+            }));
         for (i, row) in self.sessions.chunks(cols).enumerate() {
-            let mut r = div().flex_1().min_h(px(0.)).flex().border_color(divider).when(i > 0, |d| d.border_t_2());
+            let mut r = div()
+                .id(("grid-row", i))
+                .flex_1()
+                .min_h(px(0.))
+                .relative()
+                .flex()
+                .border_color(divider)
+                .when(i > 0, |d| d.border_t_2())
+                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DragDivider>, _, cx| {
+                    if e.drag(cx).0 == i && e.drag(cx).1.is_some() {
+                        this.drag_divider(e, cx);
+                    }
+                }));
+            r = weighted(r, sizes.rows.get(i).copied().unwrap_or(1.));
             for (j, session) in row.iter().enumerate() {
-                r = r.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .border_color(divider)
-                        .when(j > 0, |d| d.border_l_2())
-                        .child(self.render_pane(session, t, cx)),
-                );
+                let pane = div()
+                    .id(("grid-pane", session.entity_id().as_u64() as usize))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .relative()
+                    .flex()
+                    .border_color(divider)
+                    .when(j > 0, |d| d.border_l_2())
+                    .child(self.render_pane(session, t, cx))
+                    .when(j > 0, |d| d.child(self.divider_handle(DragDivider(i, Some(j)), cx)));
+                r = r.child(weighted(pane, sizes.cols.get(i).and_then(|c| c.get(j)).copied().unwrap_or(1.)));
+            }
+            if i > 0 {
+                r = r.child(self.divider_handle(DragDivider(i, None), cx));
             }
             grid = grid.child(r);
         }
@@ -5819,5 +5976,36 @@ mod drag_tests {
         assert!(!move_item(&mut v, 5, 0));
         assert!(!move_item(&mut v, 0, 3));
         assert_eq!(v, [1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::GridSizes;
+
+    #[test]
+    fn equal_sizes_match_the_grid_shape() {
+        let g = GridSizes::equal(5, 3);
+        assert_eq!(g.rows.len(), 2);
+        assert_eq!(g.cols.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 2]);
+    }
+
+    #[test]
+    fn dragging_moves_only_the_two_neighbours() {
+        let mut w = vec![1., 1., 1.];
+        // 900px wide: the line before pane 2 sits at 600; move it to 450.
+        GridSizes::drag(&mut w, 2, 450., 900., 100.);
+        assert!((w[0] - 1.).abs() < 1e-5);
+        assert!((w[1] - 0.5).abs() < 1e-5);
+        assert!((w[2] - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dragging_keeps_the_minimum_size() {
+        let mut w = vec![1., 1.];
+        GridSizes::drag(&mut w, 1, 10., 1000., 200.);
+        assert!((w[0] / (w[0] + w[1]) * 1000. - 200.).abs() < 1e-3);
+        GridSizes::drag(&mut w, 1, 5000., 1000., 200.);
+        assert!((w[1] / (w[0] + w[1]) * 1000. - 200.).abs() < 1e-3);
     }
 }
