@@ -840,7 +840,8 @@ impl Render for TerminalSession {
         let grid = canvas(
             move |bounds, window, cx| {
                 grid_bounds.set(Some(bounds));
-                let new_cols = ((bounds.size.width / cell_width).floor() as usize).max(20);
+                // Fit the pane even when it's narrow, so lines never run past it.
+                let new_cols = ((bounds.size.width / cell_width).floor() as usize).max(2);
                 let new_rows = ((bounds.size.height / line_height).floor() as usize).max(4);
                 if (new_cols, new_rows) != (cols, rows) {
                     cx.defer(move |cx| {

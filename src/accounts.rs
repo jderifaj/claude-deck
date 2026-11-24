@@ -349,6 +349,28 @@ fn newest_transcript(account: &Account, cwd: &Path) -> Option<PathBuf> {
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
+/// When the account last wrote a conversation for `project`, counting the
+/// worktrees Claude Deck makes beside it (`<project>-worktrees-…`).
+fn last_used(account: &Account, project: &Path) -> Option<SystemTime> {
+    let slug = project_slug(project);
+    let worktrees = format!("{slug}-worktrees-");
+    fs::read_dir(account.data_dir().join("projects"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n == slug || n.starts_with(&worktrees)))
+        .filter_map(|dir| fs::read_dir(dir.path()).ok())
+        .flat_map(|files| files.flatten())
+        .filter(|f| f.path().extension().is_some_and(|e| e == "jsonl"))
+        .filter_map(|f| f.metadata().and_then(|m| m.modified()).ok())
+        .max()
+}
+
+/// The id of the account that most recently worked in `project`, judged by
+/// whose Claude history for it is newest. Only file times are read.
+pub fn last_account_for(accounts: &[Account], project: &Path) -> Option<String> {
+    accounts.iter().filter_map(|a| Some((last_used(a, project)?, a))).max_by_key(|(t, _)| *t).map(|(_, a)| a.id.clone())
+}
+
 /// Session id of the account's most recent conversation in `cwd`.
 pub fn latest_conversation(account: &Account, cwd: &Path) -> Option<String> {
     Some(newest_transcript(account, cwd)?.file_stem()?.to_string_lossy().into_owned())

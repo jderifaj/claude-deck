@@ -25,7 +25,11 @@ fn icon(name: &str) -> Option<String> {
         "copy" => r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#,
         "chevron-down" => r#"<path d="m6 9 6 6 6-6"/>"#,
         "chevron-right" => r#"<path d="m9 6 6 6-6 6"/>"#,
-        "check" => r#"<path d="m5 12 5 5 9-10"/>"#,
+        // Chevrons pointing in (close every section) and out (open them all).
+        "collapse-all" => r#"<path d="m7 4 5 5 5-5M7 20l5-5 5 5"/>"#,
+        "expand-all" => r#"<path d="m7 9 5-5 5 5M7 15l5 5 5-5"/>"#,
+        "edit" => r#"<path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>"#,
+        "check" =>r#"<path d="m5 12 5 5 9-10"/>"#,
         "task" => r#"<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/>"#,
         "logout" => r#"<path d="M9 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3"/><path d="m16 17 5-5-5-5M21 12H9"/>"#,
         "external" => r#"<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>"#,

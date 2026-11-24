@@ -65,6 +65,8 @@ enum EditTarget {
     Code(usize, usize),
     /// The Asana Personal Access Token, while connecting.
     AsanaToken,
+    /// The name over an account's Recent Projects (index into `accounts`).
+    AccountName(usize),
 }
 
 /// The Asana panel's connection and what it last loaded.
@@ -335,6 +337,9 @@ pub struct Workbench {
     server_panel: Option<EntityId>,
     /// Side-bar sections folded shut: "project:<path>", "recent", "themes".
     collapsed: HashSet<String>,
+    /// Recent project -> id of the account that last worked in it, found in
+    /// the background (see `refresh_recent_accounts`).
+    recent_accounts: HashMap<PathBuf, String>,
     /// Projects already checked for leftover worktrees this run.
     swept: HashSet<PathBuf>,
     focus_handle: FocusHandle,
@@ -389,6 +394,10 @@ const SYNC_FETCH_EVERY: Duration = Duration::from_secs(300);
 /// A charge code section being dragged to a new place in the list.
 #[derive(Clone)]
 struct DragSection(usize);
+
+/// A Recent Projects account group being dragged (index into `accounts`).
+#[derive(Clone)]
+struct DragAccountGroup(usize);
 
 /// A charge code being dragged: (section, index in it).
 #[derive(Clone)]
@@ -523,6 +532,10 @@ impl Render for Tip {
 
 const WARNING: Hsla = Hsla { h: 0.11, s: 0.9, l: 0.55, a: 1. };
 
+/// The charge code / Asana panel. Its rows truncate or wrap to fit, so it
+/// can stay narrow and leave the room to the terminals beside it.
+const RIGHT_PANEL_WIDTH: f32 = 248.;
+
 fn icon(name: &str, size: f32, color: Hsla) -> gpui::Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
@@ -550,7 +563,8 @@ fn progress_bar(key: &'static str, width: f32) -> impl IntoElement {
 /// The activity bar's Claude icon: a VTracer trace (see src/vector.rs).
 static CLAUDE_ICON: LazyLock<Arc<gpui::Image>> =
     LazyLock::new(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, crate::vector::CLAUDE_SVG.to_vec())));
-/// The Themes view: four squares in the primary colors (red, yellow, blue, green).
+/// The Themes view: a small Rothko-style color field (an orange block over a
+/// yellow one on a deeper orange ground, with soft edges).
 static THEME_COLORS_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, include_bytes!("../assets/icons/theme-colors.svg").to_vec()))
 });
@@ -935,7 +949,7 @@ impl Workbench {
             }
         });
 
-        Self {
+        let mut this = Self {
             sessions: Vec::new(),
             session_subscriptions: HashMap::new(),
             active: None,
@@ -981,13 +995,35 @@ impl Workbench {
             servers: HashMap::new(),
             server_panel: None,
             collapsed: HashSet::new(),
+            recent_accounts: HashMap::new(),
             swept: HashSet::new(),
             focus_handle: cx.focus_handle(),
             _quit: cx.on_app_quit(|this, cx| {
                 this.shutdown(cx);
                 async {}
             }),
-        }
+        };
+        this.refresh_recent_accounts(cx);
+        this
+    }
+
+    /// Look up which account last worked in each recent project, off the UI
+    /// thread, so Recent Projects can group them by account.
+    fn refresh_recent_accounts(&mut self, cx: &mut Context<Self>) {
+        let (accounts, recents) = (self.accounts.clone(), self.settings.recent_projects.clone());
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    recents.into_iter().filter_map(|p| Some((accounts::last_account_for(&accounts, &p)?, p))).map(|(a, p)| (p, a)).collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.recent_accounts = found;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---- sessions ------------------------------------------------------
@@ -1364,6 +1400,7 @@ impl Workbench {
         let id = self.next_id;
         self.settings.add_recent(workspace.project.clone());
         self.settings.save();
+        self.recent_accounts.insert(workspace.project.clone(), account.id.clone());
         let git = self.git_for(&account, &workspace.cwd);
         let s = &self.settings;
         let (command, family, size) = (s.claude_command.clone(), s.font_family.clone(), s.font_size);
@@ -2195,12 +2232,22 @@ impl Workbench {
     }
 
     fn apply_edit(&mut self, target: EditTarget, text: String) {
+        if let EditTarget::AccountName(i) = target {
+            let Some(email) = self.accounts.get(i).and_then(|a| self.email_of(a)) else { return };
+            // Clearing the name goes back to the default one.
+            match text.trim() {
+                "" => self.settings.account_names.remove(&email),
+                name => self.settings.account_names.insert(email, name.to_string()),
+            };
+            return self.settings.save();
+        }
         if text.is_empty() {
             return;
         }
         let sections = &mut self.charge_codes;
         match target {
-            EditTarget::NewSection => sections.push(ChargeSection { title: text, codes: Vec::new() }),
+            // A new section opens, ready for its first code.
+            EditTarget::NewSection => sections.push(ChargeSection { title: text, codes: Vec::new(), open: true, in_sidebar: false }),
             EditTarget::SectionTitle(i) => {
                 if let Some(s) = sections.get_mut(i) {
                     s.title = text;
@@ -2216,7 +2263,7 @@ impl Workbench {
                     *code = text;
                 }
             }
-            EditTarget::AsanaToken => return,
+            EditTarget::AsanaToken | EditTarget::AccountName(_) => return,
         }
         charge_codes::save(&self.charge_codes);
     }
@@ -2255,6 +2302,42 @@ impl Workbench {
     fn after_charge_move(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
         self.copied = None;
+        charge_codes::save(&self.charge_codes);
+        cx.notify();
+    }
+
+    /// Open or close one section's accordion. Remembered across launches.
+    fn toggle_charge_section(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(section) = self.charge_codes.get_mut(i) else { return };
+        section.open = !section.open;
+        // An edit inside a section that just closed would be left hidden.
+        if !section.open && self.editing.as_ref().is_some_and(|e| matches!(e.target, EditTarget::Code(s, _) | EditTarget::NewCode(s) if s == i)) {
+            self.editing = None;
+        }
+        charge_codes::save(&self.charge_codes);
+        cx.notify();
+    }
+
+    /// Move a section between the Charge Codes panel and the side bar
+    /// (below Recent Projects), for things kept there that aren't codes.
+    fn move_section_place(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(section) = self.charge_codes.get_mut(i) else { return };
+        section.in_sidebar = !section.in_sidebar;
+        self.editing = None;
+        charge_codes::save(&self.charge_codes);
+        cx.notify();
+    }
+
+    /// The header's button: close every section, or open them all if
+    /// they're all closed already.
+    fn toggle_all_sections(&mut self, cx: &mut Context<Self>) {
+        let open = self.charge_codes.iter().filter(|s| !s.in_sidebar).all(|s| !s.open);
+        for s in self.charge_codes.iter_mut().filter(|s| !s.in_sidebar) {
+            s.open = open;
+        }
+        if !open {
+            self.editing = self.editing.take().filter(|e| !matches!(e.target, EditTarget::Code(..) | EditTarget::NewCode(_)));
+        }
         charge_codes::save(&self.charge_codes);
         cx.notify();
     }
@@ -2724,27 +2807,61 @@ impl Workbench {
                 list = list.child(div().h(px(12.)));
             }
             list = list.child(self.section_header("recent", "Recent Projects", t, cx));
-            let recents = if self.collapsed.contains("recent") { Vec::new() } else { recents };
-            for (i, dir) in recents.into_iter().enumerate() {
-                let hover = t.list_hover_bg;
-                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let path = home_relative(&dir);
-                list = list.child(
-                    div()
-                        .id(("recent", i))
-                        .h(px(22.))
-                        .pl(px(24.))
-                        .pr(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(icon("folder", 14., t.sidebar_fg))
-                        .child(div().flex_none().child(name))
-                        .child(div().text_size(px(12.)).text_color(t.fg_muted).truncate().child(path))
-                        .on_click(cx.listener(move |this, _, w, cx| this.open_recent(dir.clone(), w, cx))),
-                );
+            if !self.collapsed.contains("recent") {
+                // Grouped by the Claude account that last worked in each
+                // project, in the order the user dragged them into, then
+                // any project no account has history for.
+                let order = self.account_group_order();
+                let mut groups: Vec<(Option<usize>, Vec<PathBuf>)> = order
+                    .into_iter()
+                    .map(|k| {
+                        let id = &self.accounts[k].id;
+                        (Some(k), recents.iter().filter(|p| self.recent_accounts.get(*p) == Some(id)).cloned().collect())
+                    })
+                    .collect();
+                let known: Vec<&String> = self.accounts.iter().map(|a| &a.id).collect();
+                groups.push((None, recents.iter().filter(|p| !self.recent_accounts.get(*p).is_some_and(|id| known.contains(&id))).cloned().collect()));
+                let show_names = groups.iter().filter(|(_, dirs)| !dirs.is_empty()).count() > 1 || groups[0].1.is_empty();
+                let mut i = 0usize;
+                for (account, dirs) in groups.into_iter().filter(|(_, dirs)| !dirs.is_empty()) {
+                    if show_names {
+                        list = list.child(self.render_account_group_name(account, dirs.len(), t, cx));
+                        let folded = account.and_then(|k| self.email_of(&self.accounts[k])).is_some_and(|e| self.settings.collapsed_account_groups.contains(&e));
+                        if folded {
+                            continue;
+                        }
+                    }
+                    for dir in dirs {
+                        let hover = t.list_hover_bg;
+                        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let path = home_relative(&dir);
+                        list = list.child(
+                            div()
+                                .id(("recent", i))
+                                .h(px(22.))
+                                .pl(px(if show_names { 34. } else { 24. }))
+                                .pr(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(icon("folder", 14., t.sidebar_fg))
+                                .child(div().flex_none().child(name))
+                                .child(div().min_w(px(0.)).text_size(px(12.)).text_color(t.fg_muted).truncate().child(path))
+                                .on_click(cx.listener(move |this, _, w, cx| this.open_recent(dir.clone(), w, cx))),
+                        );
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        // Sections moved out of the Charge Codes panel, each its own
+        // accordion below Recent Projects.
+        for (i, section) in self.charge_codes.iter().enumerate() {
+            if section.in_sidebar {
+                list = list.child(div().h(px(12.)).flex_none()).child(self.charge_section_block(i, true, t, cx));
             }
         }
 
@@ -2761,6 +2878,138 @@ impl Workbench {
                 t,
                 cx,
             ))
+    }
+
+    /// The name a group of Recent Projects shows under: the one the user
+    /// gave the account, else its organization, else "Personal" for a
+    /// personal plan, else its email.
+    fn account_group_name(&self, account: &Account) -> String {
+        if let Some(name) = self.email_of(account).and_then(|e| self.settings.account_names.get(&e)) {
+            return name.clone();
+        }
+        match account.status.as_ref().and_then(|s| s.org_name.as_deref()) {
+            Some(org) if org.ends_with("'s Organization") => "Personal".into(),
+            Some(org) => org.to_string(),
+            None => account.label(),
+        }
+    }
+
+    /// A heading over one account's Recent Projects. Clicking it renames
+    /// the group; `None` is the projects no account has history for.
+    /// Accounts (indexes into `accounts`) in the order their Recent
+    /// Projects groups show: the user's dragged order, then the default
+    /// account, then the rest in list order.
+    fn account_group_order(&self) -> Vec<usize> {
+        let default_email = self.settings.default_account_email.clone();
+        let mut order: Vec<usize> = (0..self.accounts.len()).collect();
+        order.sort_by_key(|&k| {
+            let email = self.email_of(&self.accounts[k]);
+            let placed = email.as_ref().and_then(|e| self.settings.account_order.iter().position(|o| o == e)).unwrap_or(usize::MAX);
+            (placed, default_email.is_none() || email != default_email, self.accounts[k].number)
+        });
+        order
+    }
+
+    /// A group heading was dropped on another: put it in that one's place
+    /// and remember the order.
+    fn move_account_group(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let mut order = self.account_group_order();
+        let (Some(a), Some(b)) = (order.iter().position(|&k| k == from), order.iter().position(|&k| k == to)) else { return };
+        if !move_item(&mut order, a, b) {
+            return;
+        }
+        self.settings.account_order = order.iter().filter_map(|&k| self.email_of(&self.accounts[k])).collect();
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_account_group(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(email) = self.accounts.get(k).and_then(|a| self.email_of(a)) else { return };
+        let folded = &mut self.settings.collapsed_account_groups;
+        match folded.iter().position(|e| *e == email) {
+            Some(at) => {
+                folded.remove(at);
+            }
+            None => folded.push(email),
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// A heading over one account's Recent Projects: click to fold it,
+    /// drag it to reorder the groups, pencil to rename it. `None` is the
+    /// projects no account has history for.
+    fn render_account_group_name(&self, account: Option<usize>, count: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let row = div().h(px(22.)).pl(px(18.)).pr(px(8.)).mt(px(4.)).flex().items_center().gap(px(6.)).text_size(px(11.)).text_color(t.fg_muted);
+        let Some(k) = account else {
+            return row.pl(px(24.)).child("Other").into_any_element();
+        };
+        if let Some(field) = self.editing(EditTarget::AccountName(k)) {
+            return div().px(px(12.)).py(px(3.)).child(field).into_any_element();
+        }
+        let a = &self.accounts[k];
+        let name = self.account_group_name(a);
+        let folded = self.email_of(a).is_some_and(|e| self.settings.collapsed_account_groups.contains(&e));
+        let hover = t.list_hover_bg;
+        let hover_strong = t.fg.opacity(0.15);
+        let drop_line = t.focus_border;
+        let preview_colors = (t.sidebar_bg, t.sidebar_fg, t.focus_border);
+        let label: SharedString = name.to_uppercase().into();
+        let group = SharedString::from(format!("account-group-{k}"));
+        let order = self.account_group_order();
+        row.id(group.clone())
+            .group(group.clone())
+            .relative()
+            .cursor_pointer()
+            .hover(move |st| st.bg(hover))
+            .on_drag(DragAccountGroup(k), move |_, _, _, cx| {
+                cx.new(|_| DragPreview { label: label.clone(), colors: preview_colors, bold: true })
+            })
+            // A line shows which side of this group the dragged one lands on.
+            .drag_over::<DragAccountGroup>(move |st, d, _, _| {
+                let at = |k: usize| order.iter().position(|&o| o == k);
+                match (at(d.0), at(k)) {
+                    (Some(from), Some(to)) if from < to => st.border_b_2().border_color(drop_line),
+                    (Some(from), Some(to)) if from > to => st.border_t_2().border_color(drop_line),
+                    _ => st,
+                }
+            })
+            .on_drop(cx.listener(move |this, d: &DragAccountGroup, _, cx| this.move_account_group(d.0, k, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .invisible()
+                    .group_hover(group.clone(), |st| st.visible())
+                    .child(icon("grip", 10., t.fg_muted)),
+            )
+            .child(icon(if folded { "chevron-right" } else { "chevron-down" }, 14., t.sidebar_fg))
+            .child(Self::avatar(a, 14.))
+            .child(div().min_w(px(0.)).truncate().font_weight(gpui::FontWeight::BOLD).child(name.to_uppercase()))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id(SharedString::from(format!("account-group-rename-{k}")))
+                    .flex_none()
+                    .rounded(px(3.))
+                    .p(px(2.))
+                    .invisible()
+                    .group_hover(group, |st| st.visible())
+                    .hover(move |st| st.bg(hover_strong))
+                    .child(icon("edit", 12., t.fg_muted))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        let name = this.accounts.get(k).map(|a| this.account_group_name(a)).unwrap_or_default();
+                        this.start_edit(EditTarget::AccountName(k), &name, "Group name", w, cx)
+                    })),
+            )
+            .when(folded, |d| d.child(div().flex_none().child(count.to_string())))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_account_group(k, cx)))
+            .into_any_element()
     }
 
     fn render_session_row(&self, session: &Entity<TerminalSession>, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2885,10 +3134,11 @@ impl Workbench {
         let hover = t.list_hover_bg;
         div()
             .relative()
-            .flex_none()
+            .min_w(px(40.))
             .child(
                 div()
                     .id(("git-chip", s.id))
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -2901,7 +3151,7 @@ impl Workbench {
                     .when(open, |d| d.bg(hover))
                     .hover(move |st| st.bg(hover))
                     .child(icon("github", 12., t.fg))
-                    .child(div().max_w(px(130.)).truncate().text_size(px(12.)).text_color(t.fg).child(label))
+                    .child(div().min_w(px(0.)).max_w(px(130.)).truncate().text_size(px(12.)).text_color(t.fg).child(label))
                     .child(icon("chevron-down", 12., t.fg_muted))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -3375,7 +3625,7 @@ impl Workbench {
         let open = self.account_menu == Some(id);
         div()
             .relative()
-            .flex_none()
+            .min_w(px(40.))
             .child(
                 div()
                     .id(("account-chip", s.id))
@@ -3391,8 +3641,9 @@ impl Workbench {
                     .bg(color.opacity(0.14))
                     .cursor_pointer()
                     .hover(move |st| st.bg(color.opacity(0.24)))
+                    .min_w(px(0.))
                     .child(Self::avatar(&account, 15.))
-                    .child(div().max_w(px(200.)).truncate().text_size(px(12.)).text_color(t.fg).child(account.label()))
+                    .child(div().min_w(px(0.)).max_w(px(200.)).truncate().text_size(px(12.)).text_color(t.fg).child(account.label()))
                     .child(icon("chevron-down", 12., t.fg_muted))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -3519,16 +3770,21 @@ impl Workbench {
             .border_b_1()
             .border_color(t.border)
             .when(active, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(1.)).bg(t.tab_active_border_top)))
+            // A narrow pane (grid, side bar and right panel open) squeezes the
+            // header: the label, branch and chip names truncate rather than
+            // pushing the row past the pane, and the header clips what's left.
+            .min_w(px(0.))
+            .overflow_hidden()
             .child(icon("claude", 14., if active { t.tab_active_fg } else { t.tab_inactive_fg }))
-            .child(div().truncate().child(label))
+            .child(div().min_w(px(0.)).truncate().child(label))
             .child(
                 div()
                     .relative()
-                    .flex_none()
+                    .min_w(px(24.))
                     .child(
                         div()
                             .id(("pane-branch", sid))
-                            .flex_none()
+                            .min_w(px(0.))
                             .flex()
                             .items_center()
                             .gap(px(3.))
@@ -3538,7 +3794,7 @@ impl Workbench {
                             .bg(t.badge_bg.opacity(0.5))
                             .text_size(px(11.))
                             .child(icon("branch", 10., t.badge_fg))
-                            .child(badge)
+                            .child(div().min_w(px(0.)).truncate().child(badge))
                             .when(linked, |d| {
                                 let hover = t.badge_bg;
                                 d.cursor_pointer()
@@ -3672,6 +3928,9 @@ impl Workbench {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
+            // Nothing in a pane draws past its edge (into the next pane or
+            // under the right panel); menus are deferred, so they still can.
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(t.term_bg)
@@ -3766,7 +4025,7 @@ impl Workbench {
             .when_some(active, |d, session| {
                 let tt = session.read(cx).theme(cx);
                 d.children(self.render_exit_bar(&session, &tt, cx))
-                    .child(div().flex_1().min_h(px(0.)).bg(tt.term_bg).child(Self::terminal_view(&session)))
+                    .child(div().flex_1().min_h(px(0.)).overflow_hidden().bg(tt.term_bg).child(Self::terminal_view(&session)))
             })
     }
 
@@ -4042,8 +4301,9 @@ impl Workbench {
 
     fn render_right_panel(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(280.))
+            .w(px(RIGHT_PANEL_WIDTH))
             .flex_none()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(t.sidebar_bg)
@@ -4061,7 +4321,17 @@ impl Workbench {
                         .pl(px(20.))
                         .pr(px(8.))
                         .text_size(px(12.))
-                        .child(div().flex_1().child("CHARGE CODES"))
+                        .child(div().flex_1().min_w(px(0.)).truncate().child("CHARGE CODES"))
+                        .when(self.charge_codes.iter().any(|s| !s.in_sidebar), |d| {
+                            let all_closed = self.charge_codes.iter().filter(|s| !s.in_sidebar).all(|s| !s.open);
+                            d.child(self.icon_button(
+                                "cc-toggle-all",
+                                if all_closed { "expand-all" } else { "collapse-all" },
+                                t,
+                                |this, _, _, cx| this.toggle_all_sections(cx),
+                                cx,
+                            ))
+                        })
                         .child(self.icon_button("cc-add-section", "plus", t, |this, _, w, cx| {
                             this.start_edit(EditTarget::NewSection, "", "Section title", w, cx)
                         }, cx))
@@ -4572,11 +4842,15 @@ impl Workbench {
         rows
     }
 
-    fn render_charge_codes(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// One charge code section: its accordion heading, then (when open)
+    /// its codes and an "Add charge code" row. `divided` draws the line
+    /// above it. Used by the right panel and, for sections kept there, the
+    /// side bar.
+    fn charge_section_block(&self, i: usize, divided: bool, t: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let section = &self.charge_codes[i];
         let hover = t.list_hover_bg;
         // Icon buttons sit on rows that already show the hover color.
         let hover_strong = t.fg.opacity(0.15);
-        let field_row = |field: Entity<TextField>| div().px(px(12.)).py(px(3.)).child(field);
         let drop_line = t.focus_border;
         let preview_colors = (t.sidebar_bg, t.sidebar_fg, t.focus_border);
         // Shown on hover: a grip to drag the row by (the whole row drags).
@@ -4592,9 +4866,222 @@ impl Workbench {
                 .group_hover(group, |st| st.visible())
                 .child(icon("grip", 12., t.fg_muted))
         };
+        let field_row = |field: Entity<TextField>| div().px(px(12.)).py(px(3.)).child(field);
+        // Sections are divided by a line.
+        // The whole section is a drop target for a dragged section; a
+        // line shows which side of it the dragged one will land on.
+        let mut block = div()
+            .id(SharedString::from(format!("cc-block-{i}")))
+            .flex()
+            .flex_col()
+            .py(px(6.))
+            .when(divided, |d| d.border_t_1().border_color(t.border))
+            .drag_over::<DragSection>(move |st, d, _, _| {
+                if d.0 < i {
+                    st.border_b_2().border_color(drop_line)
+                } else if d.0 > i {
+                    st.border_t_2().border_color(drop_line)
+                } else {
+                    st
+                }
+            })
+            .on_drop(cx.listener(move |this, d: &DragSection, _, cx| this.move_section(d.0, i, cx)));
+
+        block = match self.editing(EditTarget::SectionTitle(i)) {
+            Some(field) => block.child(field_row(field)),
+            None => {
+                let group = SharedString::from(format!("cc-section-{i}"));
+                let in_sidebar = section.in_sidebar;
+                let tip_colors = (t.sidebar_bg, t.fg, t.border);
+                let title = section.title.clone();
+                let label: SharedString = section.title.clone().into();
+                block.child(
+                    div()
+                        .id(group.clone())
+                        .group(group.clone())
+                        .relative()
+                        .child(grip(group.clone()))
+                        .on_drag(DragSection(i), move |_, _, _, cx| {
+                            cx.new(|_| DragPreview { label: label.clone(), colors: preview_colors, bold: true })
+                        })
+                        // A code dropped on a title goes first in that section.
+                        .drag_over::<DragCode>(move |st, _, _, _| st.border_t_2().border_color(drop_line))
+                        .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, Some(0)), cx)))
+                        .h(px(26.))
+                        .pl(px(14.))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(icon(if section.open { "chevron-down" } else { "chevron-right" }, 16., t.sidebar_fg))
+                        .child(div().flex_1().min_w(px(0.)).truncate().font_weight(gpui::FontWeight::BOLD).child(section.title.clone()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cc-move-section-{i}")))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .p(px(2.))
+                                .cursor_pointer()
+                                .invisible()
+                                .group_hover(group.clone(), |st| st.visible())
+                                .hover(move |st| st.bg(hover_strong))
+                                .child(icon(if in_sidebar { "sidebar-right" } else { "sidebar" }, 14., t.sidebar_fg))
+                                .tooltip(move |_, cx| {
+                                    let text = if in_sidebar { "Move to Charge Codes" } else { "Move to the side bar" };
+                                    cx.new(|_| Tip { text: text.into(), colors: tip_colors }).into()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_section_place(i, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cc-rename-section-{i}")))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .p(px(2.))
+                                .cursor_pointer()
+                                .invisible()
+                                .group_hover(group.clone(), |st| st.visible())
+                                .hover(move |st| st.bg(hover_strong))
+                                .child(icon("edit", 14., t.sidebar_fg))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.start_edit(EditTarget::SectionTitle(i), &title, "Section title", w, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cc-delete-section-{i}")))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .p(px(2.))
+                                .cursor_pointer()
+                                .invisible()
+                                .group_hover(group, |st| st.visible())
+                                .hover(move |st| st.bg(hover_strong))
+                                .child(icon("trash", 14., t.sidebar_fg))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.request_delete_section(i, w, cx);
+                                })),
+                        )
+                        .child(Self::count_badge(section.codes.len(), t))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_charge_section(i, cx))),
+                )
+            }
+        };
+
+        if !section.open {
+            return block;
+        }
+
+        for (j, code) in section.codes.iter().enumerate() {
+            if let Some(field) = self.editing(EditTarget::Code(i, j)) {
+                block = block.child(field_row(field));
+                continue;
+            }
+            let group = SharedString::from(format!("cc-code-{i}-{j}"));
+            let copied = self.copied == Some((i, j));
+            let value = code.clone();
+            let label: SharedString = code.clone().into();
+            block = block.child(
+                div()
+                    .id(group.clone())
+                    .group(group.clone())
+                    .relative()
+                    .child(grip(group.clone()))
+                    .on_drag(DragCode(i, j), move |_, _, _, cx| {
+                        cx.new(|_| DragPreview { label: label.clone(), colors: preview_colors, bold: false })
+                    })
+                    .drag_over::<DragCode>(move |st, d, _, _| {
+                        if d.0 == i && d.1 < j {
+                            st.border_b_2().border_color(drop_line)
+                        } else if d.0 == i && d.1 == j {
+                            st
+                        } else {
+                            st.border_t_2().border_color(drop_line)
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, Some(j)), cx)))
+                    .h(px(24.))
+                    .pl(px(20.))
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(hover))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(code.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("cc-delete-{i}-{j}")))
+                            .flex_none()
+                            .rounded(px(3.))
+                            .p(px(2.))
+                            .invisible()
+                            .group_hover(group, |st| st.visible())
+                            .hover(move |st| st.bg(hover_strong))
+                            .child(icon("close", 14., t.sidebar_fg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_code(i, j, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("cc-copy-{i}-{j}")))
+                            .flex_none()
+                            .rounded(px(3.))
+                            .p(px(2.))
+                            .hover(move |st| st.bg(hover_strong))
+                            .child(if copied { icon("check", 14., t.success_fg) } else { icon("copy", 14., t.sidebar_fg) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_code(i, j, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.start_edit(EditTarget::Code(i, j), &value, "Charge code", w, cx)
+                    })),
+            );
+        }
+
+        block = match self.editing(EditTarget::NewCode(i)) {
+            Some(field) => block.child(field_row(field)),
+            None => block.child(
+                div()
+                    .id(SharedString::from(format!("cc-add-code-{i}")))
+                    // A code dropped here goes last in this section.
+                    .drag_over::<DragCode>(move |st, _, _, _| st.border_t_2().border_color(drop_line))
+                    .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, None), cx)))
+                    .h(px(24.))
+                    .pl(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_color(t.fg_muted)
+                    .hover(move |st| st.bg(hover))
+                    .child(icon("plus", 14., t.fg_muted))
+                    .child("Add charge code")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.start_edit(EditTarget::NewCode(i), "", "Charge code", w, cx)
+                    })),
+            ),
+        };
+        block
+    }
+
+    fn render_charge_codes(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let field_row = |field: Entity<TextField>| div().px(px(12.)).py(px(3.)).child(field);
+        let in_panel = self.charge_codes.iter().filter(|s| !s.in_sidebar).count();
         let mut list = div().id("charge-codes").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().pb(px(8.));
 
-        if self.charge_codes.is_empty() && self.editing(EditTarget::NewSection).is_none() {
+        if in_panel == 0 && self.editing(EditTarget::NewSection).is_none() {
             let add = cx.listener(|this, _: &ClickEvent, w, cx| this.start_edit(EditTarget::NewSection, "", "Section title", w, cx));
             list = list.child(
                 div()
@@ -4603,184 +5090,25 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_color(t.fg_muted).child("Add a section, then the charge codes that go under it. Click a title or code to edit it."))
+                    .child(div().text_color(t.fg_muted).child("Add a section, then the charge codes that go under it. Click a section to open or close it, and a code to edit it."))
                     .child(Self::primary_button("cc-first-section", "Add Section", t, add)),
             );
         }
 
+        let mut divided = false;
         for (i, section) in self.charge_codes.iter().enumerate() {
-            // Sections are divided by a line.
-            // The whole section is a drop target for a dragged section; a
-            // line shows which side of it the dragged one will land on.
-            let mut block = div()
-                .id(SharedString::from(format!("cc-block-{i}")))
-                .flex()
-                .flex_col()
-                .py(px(6.))
-                .when(i > 0, |d| d.border_t_1().border_color(t.border))
-                .drag_over::<DragSection>(move |st, d, _, _| {
-                    if d.0 < i {
-                        st.border_b_2().border_color(drop_line)
-                    } else if d.0 > i {
-                        st.border_t_2().border_color(drop_line)
-                    } else {
-                        st
-                    }
-                })
-                .on_drop(cx.listener(move |this, d: &DragSection, _, cx| this.move_section(d.0, i, cx)));
-
-            block = match self.editing(EditTarget::SectionTitle(i)) {
-                Some(field) => block.child(field_row(field)),
-                None => {
-                    let group = SharedString::from(format!("cc-section-{i}"));
-                    let title = section.title.clone();
-                    let label: SharedString = section.title.clone().into();
-                    block.child(
-                        div()
-                            .id(group.clone())
-                            .group(group.clone())
-                            .relative()
-                            .child(grip(group.clone()))
-                            .on_drag(DragSection(i), move |_, _, _, cx| {
-                                cx.new(|_| DragPreview { label: label.clone(), colors: preview_colors, bold: true })
-                            })
-                            // A code dropped on a title goes first in that section.
-                            .drag_over::<DragCode>(move |st, _, _, _| st.border_t_2().border_color(drop_line))
-                            .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, Some(0)), cx)))
-                            .h(px(26.))
-                            .pl(px(20.))
-                            .pr(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_1().truncate().font_weight(gpui::FontWeight::BOLD).child(section.title.clone()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("cc-delete-section-{i}")))
-                                    .flex_none()
-                                    .rounded(px(3.))
-                                    .p(px(2.))
-                                    .cursor_pointer()
-                                    .invisible()
-                                    .group_hover(group, |st| st.visible())
-                                    .hover(move |st| st.bg(hover_strong))
-                                    .child(icon("trash", 14., t.sidebar_fg))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        this.request_delete_section(i, w, cx);
-                                    })),
-                            )
-                            .cursor_pointer()
-                            .hover(move |st| st.bg(hover))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.start_edit(EditTarget::SectionTitle(i), &title, "Section title", w, cx)
-                            })),
-                    )
-                }
-            };
-
-            for (j, code) in section.codes.iter().enumerate() {
-                if let Some(field) = self.editing(EditTarget::Code(i, j)) {
-                    block = block.child(field_row(field));
-                    continue;
-                }
-                let group = SharedString::from(format!("cc-code-{i}-{j}"));
-                let copied = self.copied == Some((i, j));
-                let value = code.clone();
-                let label: SharedString = code.clone().into();
-                block = block.child(
-                    div()
-                        .id(group.clone())
-                        .group(group.clone())
-                        .relative()
-                        .child(grip(group.clone()))
-                        .on_drag(DragCode(i, j), move |_, _, _, cx| {
-                            cx.new(|_| DragPreview { label: label.clone(), colors: preview_colors, bold: false })
-                        })
-                        .drag_over::<DragCode>(move |st, d, _, _| {
-                            if d.0 == i && d.1 < j {
-                                st.border_b_2().border_color(drop_line)
-                            } else if d.0 == i && d.1 == j {
-                                st
-                            } else {
-                                st.border_t_2().border_color(drop_line)
-                            }
-                        })
-                        .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, Some(j)), cx)))
-                        .h(px(24.))
-                        .pl(px(20.))
-                        .pr(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .hover(move |st| st.bg(hover))
-                        .child(div().flex_1().truncate().child(code.clone()))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cc-delete-{i}-{j}")))
-                                .flex_none()
-                                .rounded(px(3.))
-                                .p(px(2.))
-                                .invisible()
-                                .group_hover(group, |st| st.visible())
-                                .hover(move |st| st.bg(hover_strong))
-                                .child(icon("close", 14., t.sidebar_fg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_code(i, j, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cc-copy-{i}-{j}")))
-                                .flex_none()
-                                .rounded(px(3.))
-                                .p(px(2.))
-                                .hover(move |st| st.bg(hover_strong))
-                                .child(if copied { icon("check", 14., t.success_fg) } else { icon("copy", 14., t.sidebar_fg) })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_code(i, j, cx);
-                                })),
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.start_edit(EditTarget::Code(i, j), &value, "Charge code", w, cx)
-                        })),
-                );
+            if section.in_sidebar {
+                continue;
             }
-
-            block = match self.editing(EditTarget::NewCode(i)) {
-                Some(field) => block.child(field_row(field)),
-                None => block.child(
-                    div()
-                        .id(SharedString::from(format!("cc-add-code-{i}")))
-                        // A code dropped here goes last in this section.
-                        .drag_over::<DragCode>(move |st, _, _, _| st.border_t_2().border_color(drop_line))
-                        .on_drop(cx.listener(move |this, d: &DragCode, _, cx| this.move_code((d.0, d.1), (i, None), cx)))
-                        .h(px(24.))
-                        .pl(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .text_color(t.fg_muted)
-                        .hover(move |st| st.bg(hover))
-                        .child(icon("plus", 14., t.fg_muted))
-                        .child("Add charge code")
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.start_edit(EditTarget::NewCode(i), "", "Charge code", w, cx)
-                        })),
-                ),
-            };
-            list = list.child(block);
+            list = list.child(self.charge_section_block(i, divided, t, cx));
+            divided = true;
         }
 
         if let Some(field) = self.editing(EditTarget::NewSection) {
             list = list.child(
                 div()
                     .py(px(6.))
-                    .when(!self.charge_codes.is_empty(), |d| d.border_t_1().border_color(t.border))
+                    .when(in_panel > 0, |d| d.border_t_1().border_color(t.border))
                     .child(field_row(field)),
             );
         }
@@ -5907,7 +6235,7 @@ impl Render for Workbench {
                     .flex()
                     .child(self.render_activity_bar(&t, cx))
                     .when(self.sidebar_visible, |d| d.child(self.render_sidebar(&t, cx)))
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(editor))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().flex().flex_col().child(editor))
                     .when(self.right_panel_visible, |d| d.child(self.render_right_panel(&t, cx))),
             )
             .child(self.render_status_bar(&t, cx))

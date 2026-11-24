@@ -41,6 +41,14 @@ pub struct Settings {
     /// GitHub usernames the user confirmed are signed in to GitHub in their
     /// Chrome profile (Claude Deck can't see browser logins itself).
     pub github_web_confirmed: Vec<String>,
+    /// Claude account email -> the name its group of Recent Projects shows
+    /// under (set by clicking the group's name).
+    pub account_names: BTreeMap<String, String>,
+    /// Account emails in the order their Recent Projects groups show
+    /// (dragged by the group's heading). Accounts not listed go after.
+    pub account_order: Vec<String>,
+    /// Account emails whose Recent Projects group is folded shut.
+    pub collapsed_account_groups: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -71,6 +79,9 @@ impl Default for Settings {
             approved_servers: BTreeMap::new(),
             chrome_profile_for_github: BTreeMap::new(),
             github_web_confirmed: Vec::new(),
+            account_names: BTreeMap::new(),
+            account_order: Vec::new(),
+            collapsed_account_groups: Vec::new(),
         }
     }
 }
