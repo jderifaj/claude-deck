@@ -55,6 +55,7 @@ Claude Code CLI (`claude`) installed and signed in.
 
 ## Getting started
 ```sh
+./scripts/setup.sh                  # installs Xcode CLI tools, Rust and Claude Code if missing
 ./scripts/bundle.sh                 # builds dist/Claude Deck.app
 cargo run --release -- ~/Sites/proj # or run directly, opening sessions for folders
 ```
