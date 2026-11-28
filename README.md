@@ -54,11 +54,31 @@ Claude Code CLI (`claude`) installed and signed in.
 
 
 ## Getting started
+
+### Download (no build needed)
+Download `Claude-Deck-<version>.pkg` from [Releases](https://github.com/jderifaj/claude-deck/releases) and open
+it. It installs Claude Deck in Applications and installs the Claude Code CLI if it's missing. Or, from a terminal:
 ```sh
-./scripts/setup.sh                  # installs Xcode CLI tools, Rust and Claude Code if missing
-./scripts/bundle.sh                 # builds dist/Claude Deck.app
+curl -fsSL https://raw.githubusercontent.com/jderifaj/claude-deck/main/scripts/install-release.sh | sh
+```
+The app isn't signed with an Apple Developer ID, so the first time you open a downloaded `.pkg`, macOS says it
+can't check it: open **System Settings ▸ Privacy & Security** and click **Open Anyway**. The `curl` command
+skips that prompt.
+
+### Build from source
+```sh
+./scripts/install.sh                # installs Xcode CLI tools, Rust and Claude Code if missing,
+                                    # then builds the app into /Applications
+./scripts/bundle.sh                 # just build dist/Claude Deck.app (--install copies it to Applications)
+./scripts/package.sh                # build the installers: dist/Claude-Deck-<version>.pkg and .zip
 cargo run --release -- ~/Sites/proj # or run directly, opening sessions for folders
 ```
+Run from a terminal, Claude Deck quits when that terminal closes. Open the installed app for everyday use.
+
+### Releasing
+Bump `version` in `Cargo.toml`, then push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The
+Release workflow builds a universal (Apple silicon + Intel) `.pkg` and `.zip` and attaches them to a GitHub
+release.
 
 ## Sessions
 - **⌘T** new session in the current project · **⌘O** open folder · **⌘W** close
@@ -66,6 +86,14 @@ cargo run --release -- ~/Sites/proj # or run directly, opening sessions for fold
   up to date). Counts refresh every 15 seconds and the remote is fetched every 5 minutes; click to check now.
 - At launch a loader covers the window until Claude Code, account logins, themes and app icons are found
   (at most 15 seconds, with a skip link after 4).
+- **⌃`** or the terminal button in the far-left bar opens a terminal in the active session's folder. The first
+  click asks which app to use (Ghostty, Terminal, iTerm2, Warp, WezTerm, kitty, Alacritty or Hyper, whichever are
+  installed, or **Choose another app…** for any other); right-click the button to change it.
+- The **Git** menu pushes or pulls the active session's branch (as its window's GitHub account; pulls only
+  fast-forward), checks the remote, opens the branch on GitHub, picks the window's GitHub account, copies the
+  branch name and reveals the folder in Finder.
+- The **Claude** menu starts a session, restarts Claude in the active window, switches or adds accounts, runs
+  `/resume`, `/compact`, `/clear` and `/model` in the active window, and updates Claude Code.
 - **⌥⌘←/→** switch sessions · **⌘\\** grid ↔ tabs · **⌘B** side bar · **⇧⌘E / ⇧⌘T** sessions / themes
 - Shift/Option+Enter inserts a newline in Claude's prompt; ⌘C / ⌘V copy and paste.
 

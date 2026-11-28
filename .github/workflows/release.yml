@@ -1,0 +1,54 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish a release with the installers attached.
+# Run it by hand (Actions > Release > Run workflow) to build them without
+# releasing; they're kept as the run's artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - name: Build the installer and app (Apple silicon + Intel)
+        run: ./scripts/package.sh --universal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-deck-macos
+          path: |
+            dist/*.pkg
+            dist/*.zip
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.pkg dist/*.zip \
+            --title "Claude Deck $GITHUB_REF_NAME" --generate-notes

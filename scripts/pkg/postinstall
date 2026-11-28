@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs as root after the installer copies Claude Deck.app into /Applications.
+# Claude Deck runs the Claude Code CLI (`claude`) in each window, so install
+# it for the signed-in user if they don't have it yet. Never fails the
+# install: Claude Deck tells the user at launch if `claude` is still missing.
+USER_NAME=$(stat -f%Su /dev/console 2>/dev/null)
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ] || [ "$USER_NAME" = loginwindow ]; then
+  exit 0
+fi
+USER_HOME=$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+[ -n "$USER_HOME" ] || exit 0
+
+as_user() {
+  sudo -u "$USER_NAME" -H env HOME="$USER_HOME" "$@"
+}
+
+for bin in "$USER_HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
+  if [ -x "$bin" ]; then
+    echo "Claude Code is already installed at $bin."
+    exit 0
+  fi
+done
+if as_user /bin/zsh -lc 'command -v claude' >/dev/null 2>&1; then
+  echo "Claude Code is already installed."
+  exit 0
+fi
+
+echo "Installing Claude Code for $USER_NAME..."
+as_user /bin/bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || \
+  echo "Couldn't install Claude Code. Install it later: curl -fsSL https://claude.ai/install.sh | bash"
+exit 0

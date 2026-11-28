@@ -17,6 +17,8 @@ use gpui::{
 };
 
 use crate::{
+    ClaudeAddAccount, ClaudeChooseAccount, ClaudeClear, ClaudeCompact, ClaudeModel, ClaudeRestart, ClaudeResume,
+    ClaudeUpdate, GitCheckRemote, GitChooseAccount, GitCopyBranch, GitOpenOnGitHub, GitPull, GitPush, RevealInFinder,
     CloseSession, NewSession, NewTerminal, NextSession, OpenFolder, PreviousSession, ShowSessions, ShowThemes,
     ToggleAsanaPanel, ToggleChargeCodes, ToggleLayout, ToggleRightPanel, ToggleSidebar,
     accounts::{self, Account},
@@ -31,6 +33,7 @@ use crate::{
     sync,
     settings::{Settings, ThemeSetting},
     terminal::{SessionEvent, TerminalSession},
+    terminal_app::{self, InstalledTerminal},
     text_field::{TextField, TextFieldEvent},
     theme::{self, Theme},
     webserver::{self, ComposePort, Log, Project, ServerProcess, StaticServer},
@@ -327,8 +330,10 @@ pub struct Workbench {
     /// GitHub logins each window's folder points at, by its cwd. Looked up in
     /// the background when the window opens, so menus never wait on `git`.
     folder_logins: HashMap<PathBuf, FolderLogins>,
-    /// Ghostty's app icon (traced SVG), if Ghostty is installed.
-    ghostty_icon: Option<PathBuf>,
+    /// Terminal apps installed on this Mac, offered by the terminal button.
+    terminals: Vec<InstalledTerminal>,
+    /// The terminal button's "choose a terminal" menu is open.
+    terminal_menu: bool,
     /// Browsers installed on this Mac, shown as buttons in the activity bar.
     browsers: Vec<InstalledBrowser>,
     /// Web servers started (or found) per session with the webserver button.
@@ -739,11 +744,6 @@ impl Opening {
     }
 }
 
-/// Ghostty's app icon, traced to an SVG. None if Ghostty isn't installed.
-fn ghostty_icon() -> Option<PathBuf> {
-    browser::app_icon(&browser::app_bundle("Ghostty")?, "ghostty-icon")
-}
-
 fn home_relative(path: &std::path::Path) -> String {
     let home = dirs::home_dir().unwrap_or_default();
     match path.strip_prefix(&home) {
@@ -835,10 +835,13 @@ impl Workbench {
         });
 
         cx.spawn(async move |this, cx| {
-            let (ghostty, browsers) =
-                cx.background_executor().spawn(async { (ghostty_icon(), browser::installed()) }).await;
+            let saved = this.update(cx, |this, _| this.settings.terminal_app.clone()).ok().flatten();
+            let (terminals, browsers) = cx
+                .background_executor()
+                .spawn(async move { (terminal_app::installed(saved.as_deref()), browser::installed()) })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                this.ghostty_icon = ghostty;
+                this.terminals = terminals;
                 this.browsers = browsers;
                 this.startup.apps = true;
                 cx.notify();
@@ -990,7 +993,8 @@ impl Workbench {
             sync_tx,
             _sync_refresh: sync_refresh,
             folder_logins: HashMap::new(),
-            ghostty_icon: None,
+            terminals: Vec::new(),
+            terminal_menu: false,
             browsers: Vec::new(),
             servers: HashMap::new(),
             server_panel: None,
@@ -1041,31 +1045,160 @@ impl Workbench {
         }
     }
 
-    /// Open a Ghostty window in the active session's folder (else home).
+    /// The terminal the user picked, if it's still installed.
+    fn chosen_terminal(&self) -> Option<&InstalledTerminal> {
+        let saved = self.settings.terminal_app.as_deref()?;
+        self.terminals.iter().find(|t| t.matches(saved))
+    }
+
+    /// Open the chosen terminal app in the active session's folder (else
+    /// home). Until one is chosen (or if it was uninstalled), show the menu
+    /// that asks which terminal to use.
     fn new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        match self.chosen_terminal().cloned() {
+            Some(terminal) => self.open_terminal(terminal, cx),
+            None => self.toggle_terminal_menu(cx),
+        }
+    }
+
+    /// Open or close the menu that picks the terminal button's app.
+    fn toggle_terminal_menu(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.terminal_menu || self.recently_closed_menu();
+        self.close_menus(cx);
+        if was_open {
+            return;
+        }
+        self.terminal_menu = true;
+        cx.notify();
+    }
+
+    /// Save `terminal` as the terminal button's app and open it.
+    fn choose_terminal(&mut self, terminal: InstalledTerminal, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.settings.terminal_app = Some(terminal.setting());
+        self.settings.save();
+        if !self.terminals.iter().any(|t| t.matches(&terminal.setting())) {
+            self.terminals.push(terminal.clone());
+        }
+        self.notify(
+            NoticeKind::Info,
+            format!("The terminal button now opens {}. Right-click it to change.", terminal.label()),
+            cx,
+        );
+        self.open_terminal(terminal, cx);
+    }
+
+    /// Let the user pick any app (from /Applications or elsewhere) for the
+    /// terminal button.
+    fn choose_other_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Use for Terminal".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(app) = paths.into_iter().next() else { return };
+            let picked = cx.background_executor().spawn(async move { (InstalledTerminal::other(app.clone()), app) }).await;
+            let _ = this.update(cx, |this, cx| match picked {
+                (Some(terminal), _) => this.choose_terminal(terminal, cx),
+                (None, app) => this.notify(NoticeKind::Warning, format!("{} isn't an app.", app.display()), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_terminal(&mut self, terminal: InstalledTerminal, cx: &mut Context<Self>) {
         let dir = self
             .active_session()
             .map(|s| s.read(cx).workspace.cwd.clone())
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
+        let label = terminal.label();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    std::process::Command::new("open")
-                        .args(["-na", "Ghostty", "--args"])
-                        .arg(format!("--working-directory={}", dir.display()))
-                        .status()
-                })
-                .await;
-            let error = match result {
-                Ok(status) if status.success() => return,
-                Ok(_) => "Couldn't open Ghostty. Is it installed in /Applications?".to_string(),
-                Err(e) => format!("Couldn't open Ghostty: {e}"),
-            };
-            let _ = this.update(cx, |this, cx| this.notify(NoticeKind::Error, error, cx));
+            let result = cx.background_executor().spawn(async move { terminal.open(&dir) }).await;
+            if let Err(e) = result {
+                let error = format!("Couldn't open {label}: {e}");
+                let _ = this.update(cx, |this, cx| this.notify(NoticeKind::Error, error, cx));
+            }
         })
         .detach();
+    }
+
+    /// The terminal button's menu: one row per installed terminal app.
+    fn render_terminal_menu(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover = t.list_hover_bg;
+        let chosen = self.settings.terminal_app.clone();
+        let mut list = div().flex().flex_col();
+        for (i, installed) in self.terminals.iter().enumerate() {
+            let picked = installed.clone();
+            let graphic = match installed.icon.clone() {
+                Some(path) => img(path).size(px(16.)).flex_none().into_any_element(),
+                None => icon("terminal", 14., t.fg_muted).into_any_element(),
+            };
+            list = list.child(
+                div()
+                    .id(("terminal-app", i))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(graphic)
+                    .child(div().flex_1().truncate().child(installed.label()))
+                    .when(chosen.as_deref().is_some_and(|c| installed.matches(c)), |d| d.child(icon("check", 14., t.focus_border)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_terminal(picked.clone(), cx))),
+            );
+        }
+        div()
+            .id("terminal-menu")
+            .occlude()
+            .w(px(240.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(t.notification_bg)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .text_color(t.fg)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menus(cx)))
+            .child(
+                div()
+                    .px(px(12.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(t.fg_muted)
+                    .child("OPEN SESSIONS IN"),
+            )
+            .child(list)
+            .when(!self.terminals.is_empty(), |d| d.child(div().my(px(4.)).h(px(1.)).bg(t.border)))
+            .child(
+                div()
+                    .id("terminal-app-other")
+                    .h(px(26.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(icon("folder-open", 14., t.fg_muted))
+                    .child("Choose another app…")
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_other_terminal(w, cx))),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .text_size(px(11.))
+                    .text_color(t.fg_muted)
+                    .child("Right-click the terminal button to change this later."),
+            )
     }
 
     /// Open the active session's local page (its dev server, else its
@@ -1728,6 +1861,117 @@ impl Workbench {
         }
     }
 
+    // ---- Git and Claude menu bar menus --------------------------------------
+
+    /// The active session, or a notice saying the menu item needs one.
+    fn active_or_notice(&mut self, cx: &mut Context<Self>) -> Option<Entity<TerminalSession>> {
+        let session = self.active_session().cloned();
+        if session.is_none() {
+            self.notify(NoticeKind::Info, "Open a session first.", cx);
+        }
+        session
+    }
+
+    /// Git ▸ Push / Pull: run it in the active session's folder as the
+    /// window's GitHub account, then report how it went.
+    fn git_sync(&mut self, push: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.active_or_notice(cx) else { return };
+        let s = session.read(cx);
+        let (dir, git) = (s.workspace.cwd.clone(), s.git.clone());
+        let branch = Self::badge_branch(s);
+        let verb = if push { "Pushing" } else { "Pulling" };
+        self.notify(NoticeKind::Info, format!("{verb} {branch}…"), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { if push { sync::push(&dir, git.as_ref()) } else { sync::pull(&dir, git.as_ref()) } })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let _ = this.sync_tx.try_send(false);
+                match result {
+                    Ok(summary) => {
+                        let done = if push { "Pushed" } else { "Pulled" };
+                        let msg = if summary.is_empty() { format!("{done} {branch}.") } else { format!("{done} {branch}: {summary}") };
+                        this.notify(NoticeKind::Info, msg, cx);
+                    }
+                    Err(e) => {
+                        let what = if push { "push" } else { "pull" };
+                        this.notify(NoticeKind::Error, format!("Couldn't {what} {branch}: {e}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn git_open_on_github(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_or_notice(cx) else { return };
+        let cwd = session.read(cx).workspace.cwd.clone();
+        if self.folder_logins.get(&cwd).and_then(|l| l.web.clone()).is_none() {
+            return self.notify(NoticeKind::Info, "This folder has no GitHub remote.", cx);
+        }
+        self.open_branch_link(session.entity_id(), cx);
+    }
+
+    fn git_copy_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_or_notice(cx) else { return };
+        let branch = Self::badge_branch(session.read(cx));
+        cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+        self.notify(NoticeKind::Info, format!("Copied {branch}."), cx);
+    }
+
+    fn reveal_in_finder(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_or_notice(cx) else { return };
+        let dir = session.read(cx).workspace.cwd.clone();
+        cx.reveal_path(&dir);
+    }
+
+    /// Claude ▸ slash commands: type one into the active session, as if
+    /// typed at Claude's prompt. Only while Claude is running there.
+    fn claude_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.active_or_notice(cx) else { return };
+        if !session.read(cx).is_running() {
+            return self.notify(NoticeKind::Info, "Claude isn't running in this window. Restart it first.", cx);
+        }
+        session.update(cx, |s, _| s.type_text(command));
+        window.focus(&session.focus_handle(cx));
+        // Enter goes separately: in the same chunk, Claude's prompt reads the
+        // whole thing as pasted text and doesn't submit it.
+        let session = session.downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let _ = session.update(cx, |s, _| s.type_text("\r"));
+        })
+        .detach();
+    }
+
+    /// Claude ▸ Update Claude Code: `claude update`, in the background.
+    fn update_claude(&mut self, cx: &mut Context<Self>) {
+        let command = self.settings.claude_command.clone();
+        self.notify(NoticeKind::Info, "Checking for a Claude Code update…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bin = accounts::resolve_claude_bin(&command).ok_or("Claude Code isn't installed".to_string())?;
+                    let out = std::process::Command::new(bin).arg("update").output().map_err(|e| e.to_string())?;
+                    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+                    let last = text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().to_string();
+                    if out.status.success() { Ok(last) } else { Err(last) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(msg) => this.notify(
+                    NoticeKind::Info,
+                    format!("{} Restart a window to use a new version.", if msg.is_empty() { "Claude Code is up to date." } else { msg.as_str() }),
+                    cx,
+                ),
+                Err(e) => this.notify(NoticeKind::Error, format!("Couldn't update Claude Code: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
     // ---- accounts ---------------------------------------------------------
 
     fn refresh_accounts(&self) {
@@ -1760,7 +2004,8 @@ impl Workbench {
         let had_menu = self.account_menu.take().is_some()
             | self.theme_menu.take().is_some()
             | self.git_menu.take().is_some()
-            | std::mem::take(&mut self.device_menu);
+            | std::mem::take(&mut self.device_menu)
+            | std::mem::take(&mut self.terminal_menu);
         if had_menu {
             self.menu_closed_at = Some(Instant::now());
             cx.notify();
@@ -2560,25 +2805,48 @@ impl Workbench {
             .child(div().mx(px(12.)).my(px(4.)).h(px(1.)).bg(t.border))
             .child(
                 div()
-                    .id("act-terminal")
-                    .size(px(48.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .group("act-terminal")
-                    .child(match self.ghostty_icon.clone() {
-                        Some(path) => img(path)
-                            .size(px(26.))
-                            .flex_none()
-                            .opacity(0.85)
-                            .group_hover("act-terminal", |s| s.opacity(1.))
-                            .into_any_element(),
-                        None => icon("terminal", 24., t.activity_inactive_fg)
-                            .group_hover("act-terminal", move |s| s.text_color(terminal_hover_fg))
-                            .into_any_element(),
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
+                    .relative()
+                    .child(
+                        div()
+                            .id("act-terminal")
+                            .size(px(48.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .group("act-terminal")
+                            .child(match self.chosen_terminal().and_then(|c| c.icon.clone()) {
+                                Some(path) => img(path)
+                                    .size(px(26.))
+                                    .flex_none()
+                                    .opacity(0.85)
+                                    .group_hover("act-terminal", |s| s.opacity(1.))
+                                    .into_any_element(),
+                                None => icon("terminal", 24., t.activity_inactive_fg)
+                                    .group_hover("act-terminal", move |s| s.text_color(terminal_hover_fg))
+                                    .into_any_element(),
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.new_terminal(&NewTerminal, w, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_terminal_menu(cx);
+                                }),
+                            ),
+                    )
+                    .when(self.terminal_menu, |d| {
+                        d.child(deferred(
+                            anchored()
+                                .position_mode(AnchoredPositionMode::Local)
+                                .position(point(px(48.), px(4.)))
+                                .snap_to_window_with_margin(px(8.))
+                                .child(self.render_terminal_menu(t, cx)),
+                        ))
+                    }),
             )
             .child(self.render_webserver_button(t, cx))
             .children(self.browsers.iter().map(|b| {
@@ -6215,6 +6483,44 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &ToggleLayout, _, cx| this.toggle_layout(cx)))
             .on_action(cx.listener(|this, _: &NextSession, w, cx| this.cycle(1, w, cx)))
             .on_action(cx.listener(|this, _: &PreviousSession, w, cx| this.cycle(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &GitPush, _, cx| this.git_sync(true, cx)))
+            .on_action(cx.listener(|this, _: &GitPull, _, cx| this.git_sync(false, cx)))
+            .on_action(cx.listener(|this, _: &GitCheckRemote, _, cx| {
+                let _ = this.sync_tx.try_send(true);
+                this.notify(NoticeKind::Info, "Checking the remote…", cx);
+            }))
+            .on_action(cx.listener(|this, _: &GitOpenOnGitHub, _, cx| this.git_open_on_github(cx)))
+            .on_action(cx.listener(|this, _: &GitChooseAccount, _, cx| {
+                if let Some(id) = this.active_or_notice(cx).map(|s| s.entity_id()) {
+                    this.close_menus(cx);
+                    this.menu_closed_at = None;
+                    this.toggle_git_menu(id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GitCopyBranch, _, cx| this.git_copy_branch(cx)))
+            .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| this.reveal_in_finder(cx)))
+            .on_action(cx.listener(|this, _: &ClaudeRestart, _, cx| {
+                if let Some(id) = this.active_or_notice(cx).map(|s| s.entity_id()) {
+                    this.restart(id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ClaudeChooseAccount, _, cx| {
+                if let Some(id) = this.active_or_notice(cx).map(|s| s.entity_id()) {
+                    this.close_menus(cx);
+                    this.menu_closed_at = None;
+                    this.toggle_account_menu(id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ClaudeAddAccount, w, cx| {
+                if let Some(id) = this.active_or_notice(cx).map(|s| s.entity_id()) {
+                    this.add_account(id, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ClaudeResume, w, cx| this.claude_command("/resume", w, cx)))
+            .on_action(cx.listener(|this, _: &ClaudeCompact, w, cx| this.claude_command("/compact", w, cx)))
+            .on_action(cx.listener(|this, _: &ClaudeClear, w, cx| this.claude_command("/clear", w, cx)))
+            .on_action(cx.listener(|this, _: &ClaudeModel, w, cx| this.claude_command("/model", w, cx)))
+            .on_action(cx.listener(|this, _: &ClaudeUpdate, _, cx| this.update_claude(cx)))
             .relative()
             .size_full()
             .flex()

@@ -1,13 +1,42 @@
 #!/bin/sh
 # Build a release "Claude Deck.app" in ./dist.
-#   --install   also copy it to /Applications and put a shortcut on the Desktop
+#   --universal  build for both Apple silicon and Intel Macs (one binary)
+#   --install    also copy it to /Applications and put a shortcut on the Desktop
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+
+UNIVERSAL=0
+INSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --universal) UNIVERSAL=1 ;;
+    --install) INSTALL=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "Rust isn't installed. Run ./scripts/setup.sh first." >&2
+  exit 1
+fi
+
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP="dist/Claude Deck.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/claude-deck "$APP/Contents/MacOS/claude-deck"
+
+if [ "$UNIVERSAL" = 1 ]; then
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+  cargo build --release --locked --target aarch64-apple-darwin
+  cargo build --release --locked --target x86_64-apple-darwin
+  lipo -create -output "$APP/Contents/MacOS/claude-deck" \
+    target/aarch64-apple-darwin/release/claude-deck \
+    target/x86_64-apple-darwin/release/claude-deck
+else
+  cargo build --release
+  cp target/release/claude-deck "$APP/Contents/MacOS/claude-deck"
+fi
 
 # App icon: assets/icon-1024.png (regenerate with scripts/make_icon.py) -> .icns
 [ -f assets/icon-1024.png ] || python3 scripts/make_icon.py assets/icon-1024.png
@@ -28,15 +57,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>claude-deck</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-echo "Built $APP"
+# Ad-hoc signature (no Apple Developer ID): Apple silicon won't run an
+# unsigned binary, and it keeps the bundle's pieces sealed together.
+codesign --force --deep --sign - "$APP"
+echo "Built $APP ($VERSION)"
 
-if [ "$1" = "--install" ]; then
+if [ "$INSTALL" = 1 ]; then
   DEST=/Applications
   [ -w "$DEST" ] || DEST="$HOME/Applications"
   mkdir -p "$DEST"

@@ -11,6 +11,7 @@ mod glass;
 mod settings;
 mod sync;
 mod terminal;
+mod terminal_app;
 mod text_field;
 mod theme;
 mod usage;
@@ -40,6 +41,21 @@ actions!(
         ToggleLayout,
         ShowSessions,
         ShowThemes,
+        GitPush,
+        GitPull,
+        GitCheckRemote,
+        GitOpenOnGitHub,
+        GitChooseAccount,
+        GitCopyBranch,
+        RevealInFinder,
+        ClaudeRestart,
+        ClaudeChooseAccount,
+        ClaudeAddAccount,
+        ClaudeCompact,
+        ClaudeClear,
+        ClaudeResume,
+        ClaudeModel,
+        ClaudeUpdate,
         Copy,
         Paste,
         Quit,
@@ -88,7 +104,7 @@ fn main() {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("New Session", NewSession),
-                    MenuItem::action("Open Ghostty", NewTerminal),
+                    MenuItem::action("Open Terminal", NewTerminal),
                     MenuItem::action("Open Folder…", OpenFolder),
                     MenuItem::separator(),
                     MenuItem::action("Close Session", CloseSession),
@@ -114,6 +130,38 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Next Session", NextSession),
                     MenuItem::action("Previous Session", PreviousSession),
+                ],
+            },
+            // Both menus act on the active session.
+            Menu {
+                name: "Git".into(),
+                items: vec![
+                    MenuItem::action("Push", GitPush),
+                    MenuItem::action("Pull", GitPull),
+                    MenuItem::action("Check Remote Now", GitCheckRemote),
+                    MenuItem::separator(),
+                    MenuItem::action("Open Branch on GitHub", GitOpenOnGitHub),
+                    MenuItem::action("GitHub Account for This Window…", GitChooseAccount),
+                    MenuItem::separator(),
+                    MenuItem::action("Copy Branch Name", GitCopyBranch),
+                    MenuItem::action("Reveal Folder in Finder", RevealInFinder),
+                ],
+            },
+            Menu {
+                name: "Claude".into(),
+                items: vec![
+                    MenuItem::action("New Session", NewSession),
+                    MenuItem::action("Restart Claude in This Window", ClaudeRestart),
+                    MenuItem::separator(),
+                    MenuItem::action("Account for This Window…", ClaudeChooseAccount),
+                    MenuItem::action("Add Another Account…", ClaudeAddAccount),
+                    MenuItem::separator(),
+                    MenuItem::action("Resume a Conversation (/resume)", ClaudeResume),
+                    MenuItem::action("Compact Conversation (/compact)", ClaudeCompact),
+                    MenuItem::action("Clear Conversation (/clear)", ClaudeClear),
+                    MenuItem::action("Choose Model (/model)", ClaudeModel),
+                    MenuItem::separator(),
+                    MenuItem::action("Update Claude Code", ClaudeUpdate),
                 ],
             },
         ]);

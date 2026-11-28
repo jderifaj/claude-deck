@@ -49,6 +49,9 @@ pub struct Settings {
     pub account_order: Vec<String>,
     /// Account emails whose Recent Projects group is folded shut.
     pub collapsed_account_groups: Vec<String>,
+    /// Terminal app (by app name, e.g. "Ghostty") the terminal button opens.
+    /// None until the user picks one on the button's first click.
+    pub terminal_app: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -82,6 +85,7 @@ impl Default for Settings {
             account_names: BTreeMap::new(),
             account_order: Vec::new(),
             collapsed_account_groups: Vec::new(),
+            terminal_app: None,
         }
     }
 }
