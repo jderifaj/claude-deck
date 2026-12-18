@@ -26,7 +26,7 @@ use gpui::{
 use anyhow::Context as _;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::{Copy, Paste, accounts::Account, glass, guard, git_identity::{self, GitIdentity}, settings::ThemeSetting, theme::Theme, usage, worktree::Workspace};
+use crate::{Copy, Paste, accounts::Account, glass, guard, git_identity::{self, GitIdentity}, session_state, settings::ThemeSetting, theme::Theme, usage, worktree::Workspace};
 
 /// Pty reads (up to 64 KB each) waiting to be parsed: at most ~4 MB.
 const OUTPUT_QUEUE_CHUNKS: usize = 64;
@@ -233,9 +233,18 @@ impl TerminalSession {
         let resume = self.resume.take().map(|id| format!(" --resume {id}")).unwrap_or_default();
         // Safety gates (see guard.rs; only for sessions on Claude Deck's own
         // repo), plus our status line, which records this account's plan usage
-        // for the usage bar. If the file can't be written, no session.
-        let status_line = usage::status_line(&self.account.id).map(|v| ("statusLine", v));
-        let settings = guard::session_settings(self.id, &self.workspace, status_line)
+        // for the usage bar, and hooks that record what the session is doing
+        // for the pane header (session_state.rs). Hooks from --settings run
+        // alongside the user's own. If the file can't be written, no session.
+        let extra: Vec<_> = [
+            usage::status_line(&self.account.id).map(|v| ("statusLine", v)),
+            session_state::hooks_setting().map(|v| ("hooks", v)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        session_state::clear(self.id);
+        let settings = guard::session_settings(self.id, &self.workspace, &extra)
             .context("couldn't write the session's safety settings")?;
         let settings = settings.to_string_lossy().replace('\'', r"'\''");
         cmd.args(["-l", "-i", "-c", &format!("exec {}{resume} --settings '{settings}'", self.command)]);
@@ -243,6 +252,7 @@ impl TerminalSession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("CLAUDE_DECK_SESSION", self.id.to_string());
+        cmd.env("CLAUDE_DECK_APP", std::process::id().to_string());
         self.account.apply_env(&mut cmd);
         match &self.git {
             Some(git) => git.apply_env(&mut cmd),

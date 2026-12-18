@@ -129,7 +129,8 @@ Sessions working on Claude Deck itself (its repo, or one of its worktrees: a fol
   `osascript`, `launchctl`, `crontab`, `defaults write`, `diskutil`, `chown` and recursive `chmod` ask.
 - Bypass-permissions mode is disabled. If the gates can't be written, the session doesn't start.
 
-Sessions in any other folder run with your normal Claude Code settings (plus the status line), with none of these gates.
+Sessions in any other folder run with your normal Claude Code settings (plus the status line and session-status
+hooks), with none of these gates except one: the file tools can't edit `~/.claude-deck/state/`.
 
 ## File isolation
 The first session in a git repo runs in the repo itself. Every additional session in the same repo gets its own
@@ -159,6 +160,19 @@ and never stored). A repo that sets `user.name` or `user.email` in its own git c
 The Themes view (⇧⌘T) sets the default theme, which the app and every new window use. Themes come from
 VS Code's built-in themes and theme extensions installed in VS Code. To tell windows apart, give a window its
 own theme with the palette button in its header.
+
+## Session status
+Each pane header and tab shows what its session is doing: a spinner while Claude works, a pulsing orange dot
+when it waits for you (a permission prompt or a question), and a green dot when a turn has finished, until you
+look at that pane. The status bar counts the sessions waiting for you; click it to go to the next one. A thin
+bar along the bottom of the header shows how full the context is, counted against the auto-compact limit
+(orange from 80%, red from 90%).
+
+Sessions started by Claude Deck get hooks (`claude-deck --hook <event>`, run alongside your own hooks) that write
+the state to `~/.claude-deck/state/`, and the status line adds the context figures. Only the state and a time are
+stored. No session's file tools can edit `~/.claude-deck/state/`, so Claude can't fake a status; in sessions on
+Claude Deck itself the shell sandbox blocks it too. To see the raw input Claude Code sends, create `~/.claude-deck/debug/`: each hook and status line call
+then saves its last input there, without prompt text. Delete the folder when done.
 
 ## Usage bar
 The top bar shows the 5-hour and 7-day plan usage for each signed-in account, with reset countdowns.

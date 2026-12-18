@@ -83,7 +83,9 @@ fn parse_limit(v: Option<&Value>) -> Option<Limit> {
 pub fn run_statusline(account_id: &str) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
+    crate::session_state::debug_dump("statusline", &input);
     let Ok(json) = serde_json::from_str::<Value>(&input) else { return 0 };
+    crate::session_state::record_context(&json);
 
     let mut parts = Vec::new();
     if let Some(email) = signed_in_email() {

@@ -1,6 +1,7 @@
 //! Safety gates for sessions working on Claude Deck itself (its repo or one of
 //! its worktrees), passed as the session's `--settings` file. Sessions in any
-//! other folder get the same file without the gates (just the status line).
+//! other folder get the same file without the gates (just the status line,
+//! the session-state hooks, and `ALWAYS_NO_EDIT`).
 //! That level sits above user and project settings, and deny/ask rules
 //! from any level beat allow rules, so a repo's own settings can't loosen them.
 //!
@@ -87,6 +88,13 @@ const NO_EDIT: &[&str] = &[
     "~/.claude-deck/accounts/*/.claude.json",
 ];
 
+/// Never changed by the file tools in any session, gated or not: the
+/// session states the pane headers show (session_state.rs), so Claude can't
+/// fake a "done" or "needs you". Gated sessions' shells can't write there
+/// either (`NO_SHELL_WRITE` covers ~/.claude-deck); other sessions have no
+/// shell sandbox, so this stops the file tools only.
+const ALWAYS_NO_EDIT: &[&str] = &["~/.claude-deck/state/**"];
+
 /// Places the shell sandbox may never write, even when the session's folder
 /// contains them (e.g. a session opened on the home folder).
 const NO_SHELL_WRITE: &[&str] = &[
@@ -142,11 +150,11 @@ const ASK_BASH: &[&str] = &[
 /// The settings for one session: these gates (only when it works on Claude
 /// Deck itself) plus `extra` (e.g. the status line), written to
 /// ~/.claude-deck/sessions/settings-<id>.json.
-pub fn session_settings(session_id: usize, workspace: &Workspace, extra: Option<(&str, Value)>) -> Result<PathBuf> {
+pub fn session_settings(session_id: usize, workspace: &Workspace, extra: &[(&str, Value)]) -> Result<PathBuf> {
     let home = dirs::home_dir().context("no home folder")?;
-    let mut json = if is_claude_deck(&workspace.project) { settings(&home, workspace) } else { json!({}) };
-    if let Some((key, value)) = extra {
-        json[key] = value;
+    let mut json = if is_claude_deck(&workspace.project) { settings(&home, workspace) } else { ungated() };
+    for (key, value) in extra {
+        json[*key] = value.clone();
     }
     let dir = deck_dir().join("sessions");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -178,6 +186,11 @@ fn is_claude_deck_manifest(toml: &str) -> bool {
     false
 }
 
+/// Settings for a session outside Claude Deck's repo: only `ALWAYS_NO_EDIT`.
+fn ungated() -> Value {
+    json!({ "permissions": { "deny": ALWAYS_NO_EDIT.iter().map(|p| format!("Edit({p})")).collect::<Vec<_>>() } })
+}
+
 fn settings(home: &Path, workspace: &Workspace) -> Value {
     let read_rule = |p: &str| match p.strip_suffix('/') {
         Some(dir) => format!("Read({dir}/**)"),
@@ -192,7 +205,7 @@ fn settings(home: &Path, workspace: &Workspace) -> Value {
     let deny: Vec<String> = SECRETS
         .iter()
         .map(|p| read_rule(p))
-        .chain(NO_EDIT.iter().map(|p| format!("Edit({p})")))
+        .chain(NO_EDIT.iter().chain(ALWAYS_NO_EDIT).map(|p| format!("Edit({p})")))
         .chain(DENY_BASH.iter().map(|s| s.to_string()))
         .collect();
     let ask: Vec<String> = ask_read.chain(ASK_BASH.iter().map(|s| s.to_string())).collect();
@@ -244,6 +257,17 @@ mod tests {
         let ask = list(&v, "ask");
         assert!(ask.contains(&"Bash(dangerouslyDisableSandbox:true)".into()));
         assert!(ask.contains(&"Read(~/Documents/**)".into()));
+    }
+
+    #[test]
+    fn session_state_is_never_editable() {
+        let rule = "Edit(~/.claude-deck/state/**)".to_string();
+        let gated = settings(Path::new("/Users/me"), &workspace("/Users/me/Sites/app"));
+        assert!(list(&gated, "deny").contains(&rule));
+        assert!(gated["sandbox"]["filesystem"]["denyWrite"].as_array().unwrap().contains(&json!("~/.claude-deck")));
+        let other = ungated();
+        assert_eq!(list(&other, "deny"), vec![rule]);
+        assert!(other.get("sandbox").is_none());
     }
 
     #[test]

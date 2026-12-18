@@ -8,6 +8,7 @@ mod chrome;
 mod git_identity;
 mod guard;
 mod glass;
+mod session_state;
 mod settings;
 mod sync;
 mod terminal;
@@ -68,6 +69,11 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--statusline") {
         std::process::exit(usage::run_statusline(args.get(2).map(String::as_str).unwrap_or("default")));
     }
+    // Invoked by Claude Code as a session's hook (see session_state.rs).
+    if args.get(1).map(String::as_str) == Some("--hook") {
+        std::process::exit(session_state::run_hook(args.get(2).map(String::as_str)));
+    }
+    session_state::clear_stale();
 
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
         cx.bind_keys([

@@ -29,6 +29,7 @@ use crate::{
     git_identity::{self, FolderLogins, GitIdentity},
     glass,
     catalog::{self, ThemeChoice},
+    session_state::{self, Activity, SessionState},
     usage::{self, Usage},
     sync,
     settings::{Settings, ThemeSetting},
@@ -300,6 +301,12 @@ pub struct Workbench {
     grid_sizes: Option<GridSizes>,
     themes: Vec<ThemeChoice>,
     usage: HashMap<String, Usage>,
+    /// What each session is doing (by session id), from its hooks and
+    /// status line; see session_state.rs.
+    session_states: HashMap<usize, SessionState>,
+    /// When each session's pane was last looked at (active), so a finished
+    /// turn shows its "done" dot only until then.
+    seen: HashMap<usize, i64>,
     settings: Settings,
     notice: Option<Notice>,
     /// Shows and then dismisses the notice; dropped (cancelled) while the
@@ -351,6 +358,7 @@ pub struct Workbench {
     _quit: Subscription,
     _account_refresh: Task<()>,
     _usage_refresh: Task<()>,
+    _state_refresh: Task<()>,
     asana: AsanaPanel,
     _asana_refresh: Task<()>,
     /// What's still loading at launch; the loader covers the window until
@@ -871,6 +879,26 @@ impl Workbench {
             }
         });
 
+        // Session states are written by hooks as turns start, wait and end:
+        // check often, so a "needs you" dot shows within a second.
+        let state_refresh = cx.spawn(async move |this, cx| loop {
+            let found = cx.background_executor().spawn(async { session_state::load_all() }).await;
+            let alive = this.update(cx, |this, cx| {
+                if this.session_states != found {
+                    this.session_states = found;
+                    // A turn that ends in the active pane counts as seen.
+                    if let Some(id) = this.active_session().map(|s| s.read(cx).id) {
+                        this.seen.insert(id, usage::now());
+                    }
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+        });
+
         // Load the Asana tasks the first time the panel shows (also when it
         // was left open at launch). After that only the Reload button does.
         let asana_refresh = cx.spawn(async move |this, cx| loop {
@@ -968,6 +996,8 @@ impl Workbench {
             grid_sizes: None,
             themes: catalog::builtin_choices(),
             usage: usage::load_all(),
+            session_states: HashMap::new(),
+            seen: HashMap::new(),
             settings,
             notice: None,
             notice_timer: None,
@@ -985,6 +1015,7 @@ impl Workbench {
             refresh_accounts_tx,
             _account_refresh: account_refresh,
             _usage_refresh: usage_refresh,
+            _state_refresh: state_refresh,
             asana: AsanaPanel { config: asana::load_config(), ..Default::default() },
             _asana_refresh: asana_refresh,
             startup: Startup::default(),
@@ -1739,6 +1770,12 @@ impl Workbench {
     }
 
     fn activate(&mut self, session: &Entity<TerminalSession>, window: &mut Window, cx: &mut Context<Self>) {
+        // Both the pane left and the one shown have now been seen.
+        let now = usage::now();
+        if let Some(id) = self.active_session().map(|s| s.read(cx).id) {
+            self.seen.insert(id, now);
+        }
+        self.seen.insert(session.read(cx).id, now);
         self.active = Some(session.entity_id());
         window.focus(&session.focus_handle(cx));
         cx.notify();
@@ -1809,6 +1846,9 @@ impl Workbench {
         }
         let workspace = session.update(cx, |s, _| {
             s.kill();
+            session_state::clear(s.id);
+            self.session_states.remove(&s.id);
+            self.seen.remove(&s.id);
             s.workspace.clone()
         });
 
@@ -4009,6 +4049,96 @@ impl Workbench {
             )
     }
 
+    /// What to show for a session: "done" only until its pane is looked at,
+    /// and never on the active pane; "idle" shows nothing.
+    fn shown_activity(&self, id: usize, active: bool) -> Option<Activity> {
+        let state = self.session_states.get(&id)?.activity.as_ref()?;
+        match state.activity {
+            Activity::Idle => None,
+            Activity::Done if active || self.seen.get(&id).is_some_and(|&seen| seen >= state.at) => None,
+            a => Some(a),
+        }
+    }
+
+    /// The dot before a pane's or tab's label: a spinner while Claude works,
+    /// orange (pulsing) when it waits on you, green when a turn has finished.
+    fn render_activity(&self, id: usize, active: bool, t: &Theme) -> Option<AnyElement> {
+        let tip_colors = (t.sidebar_bg, t.fg, t.border);
+        let (el, tip): (AnyElement, &str) = match self.shown_activity(id, active)? {
+            Activity::Working => (spinner(("activity", id), 11., t.fg_muted).into_any_element(), "Claude is working"),
+            Activity::NeedsYou => (
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(brand_orange())
+                    .with_animation(
+                        ("needs-you", id),
+                        Animation::new(Duration::from_millis(1200)).repeat().with_easing(gpui::pulsating_between(0.35, 1.)),
+                        |d, delta| d.opacity(delta),
+                    )
+                    .into_any_element(),
+                "Claude is waiting for you",
+            ),
+            Activity::Done => (div().size(px(8.)).rounded_full().bg(t.success_fg).into_any_element(), "Claude finished"),
+            Activity::Idle => return None,
+        };
+        let tip = SharedString::from(tip);
+        Some(
+            div()
+                .id(("activity-dot", id))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(el)
+                .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone(), colors: tip_colors }).into())
+                .into_any_element(),
+        )
+    }
+
+    /// A thin bar along the bottom of a pane header or tab: how full the
+    /// session's context is, counted against the auto-compact limit.
+    fn render_context_bar(&self, id: usize, t: &Theme) -> Option<AnyElement> {
+        let context = self.session_states.get(&id)?.context.as_ref()?;
+        let pct = context.used_percentage.clamp(0., 100.);
+        let color = if pct >= 90. {
+            t.error_fg
+        } else if pct >= 80. {
+            brand_orange()
+        } else {
+            t.focus_border
+        };
+        let window = context.window_size.map_or(String::new(), |w| {
+            if w >= 1_000_000 { format!(" ({}M window)", w / 1_000_000) } else { format!(" ({}K window)", w / 1000) }
+        });
+        let tip = SharedString::from(format!("Context {pct:.0}% of the auto-compact limit{window}"));
+        let tip_colors = (t.sidebar_bg, t.fg, t.border);
+        Some(
+            div()
+                .id(("context-bar", id))
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(3.))
+                .child(div().h(px(2.)).mt(px(1.)).w(gpui::relative(pct / 100.)).bg(color))
+                .tooltip(move |_, cx| cx.new(|_| Tip { text: tip.clone(), colors: tip_colors }).into())
+                .into_any_element(),
+        )
+    }
+
+    /// The status bar's "N need you": show the next waiting session after
+    /// the active one.
+    fn show_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start = self.active.and_then(|a| self.sessions.iter().position(|s| s.entity_id() == a)).map_or(0, |i| i + 1);
+        let n = self.sessions.len();
+        let next = (0..n)
+            .map(|k| self.sessions[(start + k) % n].clone())
+            .find(|s| self.shown_activity(s.read(cx).id, false) == Some(Activity::NeedsYou));
+        if let Some(session) = next {
+            self.activate(&session, window, cx);
+        }
+    }
+
     fn render_pane_header(&self, session: &Entity<TerminalSession>, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let id = session.entity_id();
         let s = session.read(cx);
@@ -4044,7 +4174,9 @@ impl Workbench {
             .min_w(px(0.))
             .overflow_hidden()
             .child(icon("claude", 14., if active { t.tab_active_fg } else { t.tab_inactive_fg }))
+            .children(self.render_activity(sid, active, t))
             .child(div().min_w(px(0.)).truncate().child(label))
+            .children(self.render_context_bar(sid, t))
             .child(
                 div()
                     .relative()
@@ -4240,7 +4372,9 @@ impl Workbench {
                     .cursor_pointer()
                     .when(active, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(tt.tab_active_border_top)))
                     .child(div().flex_none().when(!s.is_running(), |d| d.opacity(0.4)).child(Self::avatar(&self.account_of(s), 14.)))
+                    .children(self.render_activity(s.id, active, t))
                     .child(div().flex_1().truncate().child(s.label()))
+                    .children(self.render_context_bar(s.id, &tt))
                     .child(
                         div()
                             .id(("tab-close", s.id))
@@ -5528,6 +5662,29 @@ impl Workbench {
                 .child(format!("{count} session{}", if count == 1 { "" } else { "s" }))
                 .into_any_element(),
         ));
+        let waiting: Vec<usize> = self
+            .sessions
+            .iter()
+            .map(|s| s.read(cx).id)
+            .filter(|id| self.shown_activity(*id, false) == Some(Activity::NeedsYou))
+            .collect();
+        if !waiting.is_empty() {
+            let n = waiting.len();
+            left = left.child(
+                div()
+                    .id("status-needs-you")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(gpui::white().opacity(0.08)))
+                    .child(div().size(px(7.)).rounded_full().bg(brand_orange()))
+                    .child(format!("{n} need{} you", if n == 1 { "s" } else { "" }))
+                    .on_click(cx.listener(|this, _, w, cx| this.show_next_waiting(w, cx))),
+            );
+        }
         let theme_name = t.name.clone();
         div()
             .h(px(22.))
