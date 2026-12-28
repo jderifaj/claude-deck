@@ -102,8 +102,8 @@ fn color_bars(u: f32, v: f32) -> Option<[u8; 3]> {
 }
 
 fn trace(image: ColorImage, config: Config, out: &str) {
-    let svg = vtracer::convert(image, config).expect("trace");
-    std::fs::write(out, vector::sized(&svg.to_string())).expect("write");
+    let svg = config.build().and_then(|pipeline| pipeline.to_svg(&image)).expect("trace");
+    std::fs::write(out, vector::sized(&svg)).expect("write");
     println!("wrote {out}");
 }
 

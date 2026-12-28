@@ -15,7 +15,7 @@ dirs = "7"
 smol = "2"
 signal-hook = "0.4"
 raw-window-handle = "0.6"
-vtracer = "0.6.5"
+vtracer = "1.1"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 

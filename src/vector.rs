@@ -26,8 +26,11 @@ pub fn trace_file(png: &Path, svg: &Path) -> Result<(), String> {
     for px in pixels.chunks_exact_mut(4) {
         px[3] = if px[3] >= 160 { 255 } else { 0 };
     }
-    let traced = vtracer::convert(vtracer::ColorImage { pixels, width, height }, config)?;
-    std::fs::write(svg, sized(&traced.to_string())).map_err(|e| e.to_string())
+    let traced = config
+        .build()
+        .and_then(|pipeline| pipeline.to_svg(&vtracer::ColorImage { pixels, width, height }))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(svg, sized(&traced)).map_err(|e| e.to_string())
 }
 
 /// VTracer writes pixel `width`/`height` and no viewBox; give it a viewBox so
