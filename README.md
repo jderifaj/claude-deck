@@ -185,8 +185,7 @@ in a session, and only reflects activity seen by Claude Deck sessions. No creden
 `fontFamily`, `fontSize`, `colorTheme`, `recentProjects`.
 
 ## License
-MIT, see [LICENSE](LICENSE). The vendored copy of GPUI in `vendor/gpui` is Apache-2.0
-(see `vendor/gpui/LICENSE-APACHE`); its local changes are listed in `Cargo.toml`.
+MIT, see [LICENSE](LICENSE). GPUI is Apache-2.0.
 
 Claude Deck is an independent project. It isn't made, endorsed or supported by Anthropic.
 "Claude" and the Claude logo are trademarks of Anthropic.

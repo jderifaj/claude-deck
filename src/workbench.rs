@@ -9,7 +9,7 @@ use std::{
 };
 
 use gpui::{
-    AnchoredPositionMode, AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity,
+    AnchoredPositionMode, AnyElement, App, ClickEvent, ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity,
     EntityId, FocusHandle,
     Focusable, Hsla, MouseButton, PathPromptOptions, PromptLevel, SharedString, StyleRefinement, Subscription, Task,
     Animation, AnimationExt, Transformation, Window, anchored, deferred, div, ease_in_out, ease_out_quint, img, point, prelude::*, px,
@@ -1777,7 +1777,7 @@ impl Workbench {
         }
         self.seen.insert(session.read(cx).id, now);
         self.active = Some(session.entity_id());
-        window.focus(&session.focus_handle(cx));
+        window.focus(&session.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1857,7 +1857,7 @@ impl Workbench {
                 Some(next) => self.activate(&next, window, cx),
                 None => {
                     self.active = None;
-                    window.focus(&self.focus_handle);
+                    window.focus(&self.focus_handle, cx);
                 }
             }
         }
@@ -1974,7 +1974,7 @@ impl Workbench {
             return self.notify(NoticeKind::Info, "Claude isn't running in this window. Restart it first.", cx);
         }
         session.update(cx, |s, _| s.type_text(command));
-        window.focus(&session.focus_handle(cx));
+        window.focus(&session.focus_handle(cx), cx);
         // Enter goes separately: in the same chunk, Claude's prompt reads the
         // whole thing as pasted text and doesn't submit it.
         let session = session.downgrade();
@@ -4315,8 +4315,8 @@ impl Workbench {
 
     /// A session's terminal, redrawn only when that session changes rather
     /// than whenever anything else in the window does.
-    fn terminal_view(session: &Entity<TerminalSession>) -> AnyView {
-        AnyView::from(session.clone()).cached(StyleRefinement::default().size_full())
+    fn terminal_view(session: &Entity<TerminalSession>) -> impl IntoElement {
+        session.clone().cached(StyleRefinement::default().size_full())
     }
 
     fn render_pane(&self, session: &Entity<TerminalSession>, _: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

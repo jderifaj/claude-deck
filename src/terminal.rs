@@ -19,7 +19,7 @@ use alacritty_terminal::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
     FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollWheelEvent, SharedString,
+    MouseUpEvent, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, SharedString, TextAlign,
     StrikethroughStyle, Task, TextRun, UnderlineStyle, Window, canvas, div, fill, font, point,
     prelude::*, px, size,
 };
@@ -450,7 +450,7 @@ impl TerminalSession {
         }
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let lines = match event.delta {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => f32::from(p.y) / f32::from(self.cell.height),
@@ -554,7 +554,7 @@ impl TerminalSession {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let Some((point, side)) = self.grid_point(event.position) else { return };
         self.press_point = (event.click_count == 1 && !event.modifiers.shift).then_some(point);
         let kind = match event.click_count {
@@ -894,7 +894,7 @@ impl Render for TerminalSession {
                             window.paint_quad(fill(r, cursor_color));
                         }
                     }
-                    let _ = shaped.paint(point(bounds.origin.x, y), line_height, window, cx);
+                    let _ = shaped.paint(point(bounds.origin.x, y), line_height, TextAlign::Left, None, window, cx);
                 }
             },
         )
@@ -907,7 +907,7 @@ impl Render for TerminalSession {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_key_down(cx.listener(Self::key_down))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))

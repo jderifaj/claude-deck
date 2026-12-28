@@ -2,9 +2,12 @@
 name = "claude-deck"
 version = "0.2.0"
 edition = "2021"
+# gpui 0.3 uses library features that Rust 1.99 lacks.
+rust-version = "1.101"
 
 [dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 alacritty_terminal = "0.26.0"
 portable-pty = "0.9.0"
 anyhow = "1"
@@ -24,15 +27,3 @@ objc = "0.2"
 cocoa = "=0.26.0"
 # Keychain storage for the Asana token (already in the tree through gpui).
 security-framework = "3"
-
-# Local copy of gpui 0.2.2 with fixes marked "Claude Deck patch":
-# - vendor/gpui/src/platform/mac/text_system.rs: pad glyph raster bounds 1px
-#   (round letters like C lost their left edge).
-# - vendor/gpui/src/platform.rs: swap SVG images to BGRA like other images
-#   (red and blue were exchanged, so orange icons drew blue).
-# - vendor/gpui/src/taffy.rs: f32 literals for a future-incompat warning.
-# - vendor/gpui/Cargo.toml: taffy =0.9.2 (was =0.9.0) for grid 1.0, which
-#   fixes an integer overflow (GHSA-38c5-483c-4qqp).
-# Drop this once an upstream release has these fixes.
-[patch.crates-io]
-gpui = { path = "vendor/gpui" }

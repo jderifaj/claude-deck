@@ -22,7 +22,7 @@ mod workbench;
 mod worktree;
 
 use gpui::{
-    App, Application, Bounds, Focusable, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
+    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
     WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
 };
 
@@ -75,7 +75,7 @@ fn main() {
     }
     session_state::clear_stale();
 
-    Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
+    gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-t", NewSession, None),
             KeyBinding::new("ctrl-`", NewTerminal, None),
@@ -99,6 +99,7 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![
             Menu {
+                disabled: false,
                 name: "Claude Deck".into(),
                 items: vec![
                     MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -107,6 +108,7 @@ fn main() {
                 ],
             },
             Menu {
+                disabled: false,
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("New Session", NewSession),
@@ -117,10 +119,12 @@ fn main() {
                 ],
             },
             Menu {
+                disabled: false,
                 name: "Edit".into(),
                 items: vec![MenuItem::action("Copy", Copy), MenuItem::action("Paste", Paste)],
             },
             Menu {
+                disabled: false,
                 name: "View".into(),
                 items: vec![
                     MenuItem::action("Sessions", ShowSessions),
@@ -140,6 +144,7 @@ fn main() {
             },
             // Both menus act on the active session.
             Menu {
+                disabled: false,
                 name: "Git".into(),
                 items: vec![
                     MenuItem::action("Push", GitPush),
@@ -154,6 +159,7 @@ fn main() {
                 ],
             },
             Menu {
+                disabled: false,
                 name: "Claude".into(),
                 items: vec![
                     MenuItem::action("New Session", NewSession),
@@ -193,28 +199,31 @@ fn main() {
                     }
                     let workbench = cx.new(|cx| workbench::Workbench::new(window, cx));
                     glass::match_theme(cx.global::<theme::Theme>().is_dark, cx);
-                    window.focus(&workbench.focus_handle(cx));
+                    window.focus(&workbench.focus_handle(cx), cx);
                     workbench
                 },
-            )
-            .unwrap();
+            );
         // `claude-deck DIR [DIR...]` opens a session per folder;
         // `claude-deck --smoke DIR` runs the account-switch smoke test.
         let args: Vec<String> = std::env::args().skip(1).collect();
         let smoke = args.first().is_some_and(|a| a == "--smoke");
         let dirs: Vec<_> = args.iter().map(std::path::PathBuf::from).filter(|p| p.is_dir()).collect();
-        let _ = window.update(cx, |workbench, window, cx| {
-            if smoke {
-                if let Some(dir) = dirs.first() {
-                    workbench.run_smoke(dir.clone(), window, cx);
+        cx.spawn(async move |cx| {
+            let window = window.await.expect("open the main window");
+            let _ = window.update(cx, move |workbench, window, cx| {
+                if smoke {
+                    if let Some(dir) = dirs.first() {
+                        workbench.run_smoke(dir.clone(), window, cx);
+                    }
+                    return;
                 }
-                return;
-            }
-            for dir in dirs {
-                workbench.open_session(dir.canonicalize().unwrap_or(dir), window, cx);
-            }
-        });
-        cx.on_window_closed(|cx| cx.quit()).detach();
+                for dir in dirs {
+                    workbench.open_session(dir.canonicalize().unwrap_or(dir), window, cx);
+                }
+            });
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         // Quit cleanly (stopping sessions, removing unused worktrees) when
         // asked to terminate by a signal, not only via ⌘Q.

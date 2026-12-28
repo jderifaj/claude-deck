@@ -130,7 +130,7 @@ impl TextField {
     pub fn new(text: &str, placeholder: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let blur = cx.on_blur(&focus_handle, window, |this, _, cx| this.finish(true, cx));
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         Self { buffer: Buffer::new(text), placeholder: placeholder.into(), focus_handle, done: false, secret: false, _blur: blur }
     }
 
