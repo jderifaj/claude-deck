@@ -52,6 +52,10 @@ pub struct Settings {
     /// Terminal app (by app name, e.g. "Ghostty") the terminal button opens.
     /// None until the user picks one on the button's first click.
     pub terminal_app: Option<String>,
+    /// Width of the left side bar, in points (dragged by its right edge).
+    pub sidebar_width: f32,
+    /// Width of the right panel, in points (dragged by its left edge).
+    pub right_panel_width: f32,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -86,6 +90,8 @@ impl Default for Settings {
             account_order: Vec::new(),
             collapsed_account_groups: Vec::new(),
             terminal_app: None,
+            sidebar_width: crate::workbench::SIDEBAR_WIDTH,
+            right_panel_width: crate::workbench::RIGHT_PANEL_WIDTH,
         }
     }
 }

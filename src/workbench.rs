@@ -421,6 +421,13 @@ struct DragCode(usize, usize);
 #[derive(Clone, Copy)]
 struct DragDivider(usize, Option<usize>);
 
+/// A side panel's inner edge being dragged to change the panel's width.
+#[derive(Clone, Copy, PartialEq)]
+enum DragPanelEdge {
+    Sidebar,
+    RightPanel,
+}
+
 /// Nothing follows the pointer while a divider is dragged; the panes move.
 struct DividerPreview;
 
@@ -547,7 +554,12 @@ const WARNING: Hsla = Hsla { h: 0.11, s: 0.9, l: 0.55, a: 1. };
 
 /// The charge code / Asana panel. Its rows truncate or wrap to fit, so it
 /// can stay narrow and leave the room to the terminals beside it.
-const RIGHT_PANEL_WIDTH: f32 = 248.;
+pub const RIGHT_PANEL_WIDTH: f32 = 248.;
+/// The left side bar's default width.
+pub const SIDEBAR_WIDTH: f32 = 270.;
+/// How narrow and wide the side panels can be dragged.
+const SIDEBAR_WIDTH_RANGE: (f32, f32) = (180., 600.);
+const RIGHT_PANEL_WIDTH_RANGE: (f32, f32) = (200., 640.);
 
 fn icon(name: &str, size: f32, color: Hsla) -> gpui::Svg {
     svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(color)
@@ -816,6 +828,7 @@ impl Workbench {
                         if let Some(bin) = &bin {
                             accounts::refresh_statuses(&mut list, &mut seen, recheck_all, |a| accounts::query_status(bin, a));
                         }
+                        accounts::drop_default_duplicates(&mut list);
                         (list, seen)
                     })
                     .await;
@@ -2762,6 +2775,13 @@ impl Workbench {
                             .text_size(px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child("Claude Deck"),
+                    )
+                    // The app's version, from Cargo.toml at build time.
+                    .child(
+                        div()
+                            .text_color(t.titlebar_fg)
+                            .text_size(px(11.))
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                     ),
             )
             .child(div().flex_1())
@@ -2982,10 +3002,18 @@ impl Workbench {
                 .child(self.icon_button("sb-open", "folder-open", t, |this, _, w, cx| this.prompt_for_folder(w, cx), cx))
         });
         div()
-            .w(px(270.))
+            .id("sidebar")
+            .w(px(self.sidebar_width()))
             .flex_none()
+            .relative()
             .flex()
             .flex_col()
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DragPanelEdge>, _, cx| {
+                if *e.drag(cx) == DragPanelEdge::Sidebar {
+                    let width = f32::from(e.event.position.x - e.bounds.origin.x);
+                    this.set_panel_width(DragPanelEdge::Sidebar, width, cx);
+                }
+            }))
             .bg(t.sidebar_bg)
             .text_color(t.sidebar_fg)
             .border_r_1()
@@ -3004,6 +3032,8 @@ impl Workbench {
                     .child(actions),
             )
             .child(body)
+            // Last, so it's on top of the side bar's contents.
+            .child(self.panel_edge_handle(DragPanelEdge::Sidebar, cx))
     }
 
     fn primary_button(
@@ -4473,6 +4503,60 @@ impl Workbench {
         cx.notify();
     }
 
+    fn sidebar_width(&self) -> f32 {
+        self.settings.sidebar_width.clamp(SIDEBAR_WIDTH_RANGE.0, SIDEBAR_WIDTH_RANGE.1)
+    }
+
+    fn right_panel_width(&self) -> f32 {
+        self.settings.right_panel_width.clamp(RIGHT_PANEL_WIDTH_RANGE.0, RIGHT_PANEL_WIDTH_RANGE.1)
+    }
+
+    /// Sets a side panel's width while its edge is dragged (saved when the
+    /// drag ends, see `render`).
+    fn set_panel_width(&mut self, edge: DragPanelEdge, width: f32, cx: &mut Context<Self>) {
+        let (slot, (min, max)) = match edge {
+            DragPanelEdge::Sidebar => (&mut self.settings.sidebar_width, SIDEBAR_WIDTH_RANGE),
+            DragPanelEdge::RightPanel => (&mut self.settings.right_panel_width, RIGHT_PANEL_WIDTH_RANGE),
+        };
+        let width = width.round().clamp(min, max);
+        if *slot != width {
+            *slot = width;
+            cx.notify();
+        }
+    }
+
+    /// The invisible strip along a side panel's inner edge that's dragged to
+    /// change its width; double-click puts the default width back.
+    fn panel_edge_handle(&self, edge: DragPanelEdge, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = match edge {
+            DragPanelEdge::Sidebar => "sidebar-edge",
+            DragPanelEdge::RightPanel => "right-panel-edge",
+        };
+        div()
+            .id(id)
+            .absolute()
+            .occlude()
+            .top_0()
+            .bottom_0()
+            .w(px(DIVIDER_GRAB - 2.))
+            .map(|d| match edge {
+                DragPanelEdge::Sidebar => d.right(px(-1.)),
+                DragPanelEdge::RightPanel => d.left(px(-1.)),
+            })
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_drag(edge, |_, _, _, cx| cx.new(|_| DividerPreview))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    let width = match edge {
+                        DragPanelEdge::Sidebar => SIDEBAR_WIDTH,
+                        DragPanelEdge::RightPanel => RIGHT_PANEL_WIDTH,
+                    };
+                    this.set_panel_width(edge, width, cx);
+                    this.settings.save();
+                }
+            }))
+    }
+
     /// The invisible strip over a divider that's grabbed to resize panes.
     fn divider_handle(&self, divider: DragDivider, cx: &mut Context<Self>) -> impl IntoElement {
         let vertical = divider.1.is_some();
@@ -4703,8 +4787,16 @@ impl Workbench {
 
     fn render_right_panel(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(RIGHT_PANEL_WIDTH))
+            .id("right-panel")
+            .w(px(self.right_panel_width()))
             .flex_none()
+            .relative()
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DragPanelEdge>, _, cx| {
+                if *e.drag(cx) == DragPanelEdge::RightPanel {
+                    let width = f32::from(e.bounds.origin.x + e.bounds.size.width - e.event.position.x);
+                    this.set_panel_width(DragPanelEdge::RightPanel, width, cx);
+                }
+            }))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -4773,6 +4865,8 @@ impl Workbench {
                     cx.listener(|this, _, w, cx| this.toggle_asana_panel(w, cx)),
                 ))
             })
+            // Last, so it's on top of the panel's contents.
+            .child(self.panel_edge_handle(DragPanelEdge::RightPanel, cx))
     }
 
     /// Bottom of the right panel: a way to add a panel that's turned off.
@@ -6696,6 +6790,8 @@ impl Render for Workbench {
                     .flex_1()
                     .min_h(px(0.))
                     .flex()
+                    // A side panel's new width is saved when its edge is let go.
+                    .on_drop(cx.listener(|this, _: &DragPanelEdge, _, _| this.settings.save()))
                     .child(self.render_activity_bar(&t, cx))
                     .when(self.sidebar_visible, |d| d.child(self.render_sidebar(&t, cx)))
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().flex().flex_col().child(editor))

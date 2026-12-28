@@ -311,6 +311,16 @@ pub fn one_per_login<'a>(all: &'a [Account], current: &str) -> Vec<&'a Account> 
         .collect()
 }
 
+/// Drops profiles signed in to the same Claude login as the default account:
+/// they add nothing but a second entry for one login, so only the default is
+/// kept. Their folders stay on disk, untouched.
+pub fn drop_default_duplicates(list: &mut Vec<Account>) {
+    let Some(email) = list.iter().find(|a| a.id == DEFAULT_ID).and_then(|a| a.email()).map(str::to_owned) else {
+        return;
+    };
+    list.retain(|a| a.id == DEFAULT_ID || a.email() != Some(email.as_str()));
+}
+
 /// Emails that more than one profile is signed in with, each with the
 /// profiles using it.
 pub fn shared_logins(all: &[Account]) -> Vec<(String, Vec<&Account>)> {
@@ -472,6 +482,18 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].0, "work@x.com");
         assert_eq!(shared[0].1.len(), 2);
+    }
+
+    #[test]
+    fn hides_profiles_sharing_the_default_login() {
+        let mut all = vec![signed_in("default", "work@x.com"), signed_in("account-2", "work@x.com"), signed_in("account-3", "me@y.com")];
+        drop_default_duplicates(&mut all);
+        assert_eq!(all.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["default", "account-3"]);
+        // A signed-out default hides nothing.
+        let mut all = vec![signed_in("account-2", "work@x.com"), signed_in("account-3", "work@x.com")];
+        all.insert(0, Account::default_account());
+        drop_default_duplicates(&mut all);
+        assert_eq!(all.len(), 3);
     }
 
     #[test]
