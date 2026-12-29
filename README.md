@@ -82,6 +82,8 @@ release.
 
 ## Sessions
 - **⌘T** new session in the current project · **⌘O** open folder · **⌘W** close
+- Hover a project or session in the side bar to see its full path.
+- Branch names follow the branch that's actually checked out, within about a second of a switch.
 - Next to each window's branch badge, **↑N** is commits to push and **↓N** commits to pull (a check means
   up to date). Counts refresh every 15 seconds and the remote is fetched every 5 minutes; click to check now.
 - At launch a loader covers the window until Claude Code, account logins, themes and app icons are found

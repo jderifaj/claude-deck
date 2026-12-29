@@ -370,6 +370,7 @@ pub struct Workbench {
     /// Asks the sync loop to look again now; `true` also fetches.
     sync_tx: smol::channel::Sender<bool>,
     _sync_refresh: Task<()>,
+    _branch_watch: Task<()>,
 }
 
 /// Launch work the window waits for before it's usable. Each part runs in
@@ -399,6 +400,8 @@ impl Startup {
 const STARTUP_LIMIT: Duration = Duration::from_secs(15);
 /// When the loader offers to skip the wait.
 const STARTUP_SKIP_AFTER: Duration = Duration::from_secs(4);
+/// How often each window's checked-out branch is re-read.
+const BRANCH_TICK: Duration = Duration::from_secs(1);
 /// How often the branch badges' push/pull counts are re-read from local refs.
 const SYNC_TICK: Duration = Duration::from_secs(15);
 /// How often each folder's remote is fetched for those counts.
@@ -547,6 +550,50 @@ impl Render for Tip {
             .text_size(px(12.))
             .font_family(".SystemUIFont")
             .child(self.text.clone())
+    }
+}
+
+/// A tooltip naming a project or session, with its full path (wrapped, never
+/// cut off) and anything else worth knowing under it.
+struct PathTip {
+    title: SharedString,
+    lines: Vec<SharedString>,
+    /// Background, text, muted text, border.
+    colors: (Hsla, Hsla, Hsla, Hsla),
+}
+
+impl PathTip {
+    fn new(title: impl Into<SharedString>, lines: Vec<SharedString>, t: &Theme) -> Self {
+        Self { title: title.into(), lines, colors: (t.sidebar_bg, t.fg, t.fg_muted, t.border) }
+    }
+
+    /// For `.tooltip(…)`.
+    fn build(self) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+        let Self { title, lines, colors } = self;
+        move |_, cx| cx.new(|_| PathTip { title: title.clone(), lines: lines.clone(), colors }).into()
+    }
+}
+
+impl Render for PathTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (bg, fg, muted, border) = self.colors;
+        div()
+            .max_w(px(480.))
+            .px(px(10.))
+            .py(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(4.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .text_color(muted)
+            .text_size(px(12.))
+            .font_family(".SystemUIFont")
+            .child(div().text_color(fg).font_weight(gpui::FontWeight::SEMIBOLD).child(self.title.clone()))
+            .children(self.lines.iter().map(|l| div().child(l.clone())))
     }
 }
 
@@ -934,6 +981,52 @@ impl Workbench {
             });
         });
 
+        // The branch each window's folder is on, which changes whenever Claude
+        // or another terminal switches. A switch also recounts push/pull.
+        let branch_watch = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BRANCH_TICK).await;
+                let Ok(folders) = this.update(cx, |this, cx| {
+                    this.sessions.iter().map(|s| s.read(cx).workspace.cwd.clone()).collect::<HashSet<PathBuf>>()
+                }) else {
+                    break;
+                };
+                if folders.is_empty() {
+                    continue;
+                }
+                let branches: HashMap<PathBuf, Option<String>> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let look_up = |dir: PathBuf| {
+                            let branch = worktree::current_branch(&dir);
+                            (dir, branch)
+                        };
+                        folders.into_iter().map(look_up).collect()
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    for session in &this.sessions {
+                        let s = session.read(cx);
+                        let Some(branch) = branches.get(&s.workspace.cwd) else { continue };
+                        if s.branch != *branch {
+                            // The old branch's counts would be wrong here.
+                            this.sync.remove(&s.workspace.cwd);
+                            session.update(cx, |s, _| s.branch = branch.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = this.sync_tx.try_send(false);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
         // Push/pull counts for every window's branch: local refs every
         // SYNC_TICK, a quiet `git fetch` per folder every SYNC_FETCH_EVERY
         // (or when asked), all in the background.
@@ -1036,6 +1129,7 @@ impl Workbench {
             sync: HashMap::new(),
             sync_tx,
             _sync_refresh: sync_refresh,
+            _branch_watch: branch_watch,
             folder_logins: HashMap::new(),
             terminals: Vec::new(),
             terminal_menu: false,
@@ -1602,10 +1696,8 @@ impl Workbench {
 
     /// The branch shown on a window's badge.
     fn badge_branch(s: &TerminalSession) -> String {
-        match &s.workspace.isolation {
-            Some(iso) => iso.branch.clone(),
-            None => s.branch.clone().unwrap_or_else(|| "main".into()),
-        }
+        let started_on = || s.workspace.isolation.as_ref().map(|iso| iso.branch.clone());
+        s.branch.clone().or_else(started_on).unwrap_or_else(|| "main".into())
     }
 
     /// The branch badge was clicked: open the branch on GitHub. A public
@@ -3090,6 +3182,8 @@ impl Workbench {
             let collapsed = self.collapsed.contains(&key);
             let hover = t.list_hover_bg;
             let count = sessions.len();
+            let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tip = PathTip::new(name.clone(), vec![home_relative(&project).into()], t);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("section-{key}")))
@@ -3102,11 +3196,12 @@ impl Workbench {
                     .hover(move |s| s.bg(hover))
                     .child(icon(if collapsed { "chevron-right" } else { "chevron-down" }, 16., t.sidebar_fg))
                     .child(div().flex_none().font_weight(gpui::FontWeight::BOLD).text_size(px(12.)).child(
-                        project.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default(),
+                        name.to_uppercase(),
                     ))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(t.fg_muted).truncate().child(home_relative(&project)))
                     // Folded shut: how many sessions it hides.
                     .when(collapsed, |d| d.child(div().flex_none().pr(px(4.)).text_size(px(11.)).text_color(t.fg_muted).child(count.to_string())))
+                    .tooltip(tip.build())
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(&key, cx))),
             );
             if !collapsed {
@@ -3173,6 +3268,7 @@ impl Workbench {
                         let hover = t.list_hover_bg;
                         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let path = home_relative(&dir);
+                        let tip = PathTip::new(name.clone(), vec![path.clone().into()], t);
                         list = list.child(
                             div()
                                 .id(("recent", i))
@@ -3187,6 +3283,7 @@ impl Workbench {
                                 .child(icon("folder", 14., t.sidebar_fg))
                                 .child(div().flex_none().child(name))
                                 .child(div().min_w(px(0.)).text_size(px(12.)).text_color(t.fg_muted).truncate().child(path))
+                                .tooltip(tip.build())
                                 .on_click(cx.listener(move |this, _, w, cx| this.open_recent(dir.clone(), w, cx))),
                         );
                         i += 1;
@@ -3356,13 +3453,22 @@ impl Workbench {
         let active = self.active == Some(id);
         let running = s.is_running();
         let detail = match &s.workspace.isolation {
-            Some(iso) => iso.branch.clone(),
+            Some(_) => Self::badge_branch(s),
             None => s.branch.clone().map(|b| format!("{b} · main checkout")).unwrap_or_else(|| "main checkout".into()),
         };
         let hover = t.list_hover_bg;
         let group = SharedString::from(format!("session-row-{}", s.id));
         let account = self.account_of(s);
         let who = account.label().split('@').next().unwrap_or_default().to_string();
+        let mut tip_lines: Vec<SharedString> = vec![home_relative(&s.workspace.cwd).into()];
+        if s.workspace.isolation.is_some() {
+            tip_lines.push(format!("Worktree of {}", home_relative(&s.workspace.project)).into());
+        }
+        if let Some(branch) = &s.branch {
+            tip_lines.push(format!("Branch: {branch}").into());
+        }
+        tip_lines.push(format!("Account: {}", account.label()).into());
+        let tip = PathTip::new(s.label(), tip_lines, t);
         let detail = format!("{who} · {detail}");
         div()
             .id(("session-row", s.id))
@@ -3395,6 +3501,7 @@ impl Workbench {
                         this.request_close(id, w, cx);
                     })),
             )
+            .tooltip(tip.build())
             .on_click(cx.listener(move |this, _, w, cx| this.activate_id(id, w, cx)))
     }
 
@@ -5728,7 +5835,7 @@ impl Workbench {
                     })),
             );
             let (branch, isolated) = match &s.workspace.isolation {
-                Some(iso) => (Some(iso.branch.clone()), true),
+                Some(_) => (Some(Self::badge_branch(s)), true),
                 None => (s.branch.clone(), false),
             };
             if let Some(branch) = branch {

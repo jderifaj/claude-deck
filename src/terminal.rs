@@ -85,7 +85,8 @@ pub enum SessionEvent {
 pub struct TerminalSession {
     pub id: usize,
     pub workspace: Workspace,
-    /// Branch checked out in the session's directory (looked up once).
+    /// Branch checked out in the session's directory (kept current by
+    /// the workbench's branch watch).
     pub branch: Option<String>,
     /// Claude account (profile) this session runs as.
     pub account: Account,

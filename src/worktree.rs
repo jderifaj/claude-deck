@@ -26,11 +26,33 @@ pub struct Isolation {
 }
 
 impl Workspace {
+    /// The branch checked out right now (see `current_branch`).
     pub fn branch(&self) -> Option<String> {
-        match &self.isolation {
-            Some(iso) => Some(iso.branch.clone()),
-            None => git(&self.cwd, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty()),
-        }
+        current_branch(&self.cwd)
+    }
+}
+
+/// The branch checked out in `dir`'s repo right now, or the short commit hash
+/// when HEAD is detached. None outside a repo. Reads git's HEAD file rather
+/// than running `git`, so it's cheap enough to call every second.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let dot_git = dir.ancestors().map(|d| d.join(".git")).find(|p| p.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // Worktrees and submodules: a file pointing at the real git folder.
+        let link = std::fs::read_to_string(&dot_git).ok()?;
+        dot_git.parent()?.join(link.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    match head.trim().strip_prefix("ref: refs/heads/") {
+        // Repos using the reftable format keep the real HEAD elsewhere.
+        Some(".invalid") => git(dir, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty()),
+        Some(branch) => Some(branch.to_string()),
+        None => head.trim().get(..7).map(str::to_string),
     }
 }
 
@@ -240,6 +262,27 @@ mod tests {
         assert_eq!(removed, vec![idle.isolation.unwrap().dir]);
         assert!(dirty.cwd.exists() && committed.cwd.exists());
         std::fs::remove_dir_all(root.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn current_branch_follows_switches() {
+        let root = repo();
+        git(&root, &["switch", "-qc", "feature/one"]).unwrap();
+        assert_eq!(current_branch(&root).as_deref(), Some("feature/one"));
+        assert_eq!(current_branch(&root.join("sub")).as_deref(), Some("feature/one"));
+
+        // A worktree has its own HEAD, and can leave the branch it began on.
+        let ws = isolated(&root).unwrap();
+        assert_eq!(ws.branch(), ws.isolation.as_ref().map(|i| i.branch.clone()));
+        git(&ws.cwd, &["switch", "-qc", "two"]).unwrap();
+        assert_eq!(ws.branch().as_deref(), Some("two"));
+        assert_eq!(current_branch(&root).as_deref(), Some("feature/one"));
+
+        git(&root, &["switch", "-q", "--detach"]).unwrap();
+        let hash = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(current_branch(&root).as_deref(), Some(&hash[..7]));
+        std::fs::remove_dir_all(root.parent().unwrap()).ok();
+        assert_eq!(current_branch(&root), None);
     }
 
     #[test]
